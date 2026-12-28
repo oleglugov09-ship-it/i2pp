@@ -37,6 +37,8 @@ pub struct Stream {
     wait_ms: u64
     /// Тайм-ауты подряд, без единого подтверждения.
     pub timeouts: u64
+    /// Сколько раз нам повторили уже полученное: похоже, подтверждения не доходят.
+    pub repeats: u64
 
     expected: u32
     early: Vec<(u32, u16, std.bytes.Bytes)>
@@ -98,7 +100,7 @@ priv const CHOKE: u16 = 60_000
 fn Stream.new(our_id: u32, their_id: u32, peer: [u8; 32], peer_key: [u8; 32], port: u16, incoming: bool) -> Stream {
     Stream {
         our_id, their_id, peer, peer_key, port, incoming, max_payload: MAX_PAYLOAD, unsent: std.bytes.Bytes.new(), flying: [], next_seq: 0,
-        window: 10, threshold: MAX_WINDOW, credit: 0, recover: 0, rtt_ms: 0, spread_ms: 0, wait_ms: FIRST_WAIT_MS, timeouts: 0,
+        window: 10, threshold: MAX_WINDOW, credit: 0, recover: 0, rtt_ms: 0, spread_ms: 0, wait_ms: FIRST_WAIT_MS, timeouts: 0, repeats: 0,
         expected: 0, early: [], ready: std.bytes.Bytes.new(), choked: false, ack_ms: .None, remote_closed: false, closing: false,
         close_sent: false, ends_ms: .None, ended: .None,
     }
@@ -199,6 +201,7 @@ pub fn Stream.receive(mut s: Stream, p: Packet, d: [u8], now_ms: u64) fails { Ma
     }
     if p.seq < s.expected {
         // Наше подтверждение потерялось.
+        s.repeats += 1
         s.ack_ms = .Some(now_ms)
         return
     }

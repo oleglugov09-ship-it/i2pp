@@ -1,7 +1,7 @@
 """Настоящие i2pd в сети, где есть только 127.0.0.1. Общая часть для проверок live_*.py."""
 import os, subprocess, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE); import bob
-OPT = os.path.expanduser('~/.local/opt/i2pd-3.0.0'); I2PP = os.path.join(HERE, '../target/i2pp')
+OPT = os.path.expanduser('~/.local/opt/i2pd-3.0.0'); I2PP = os.environ.get('I2PP') or os.path.join(HERE, '../target/i2pp')
 I2PD = sys.argv[1] if len(sys.argv) > 1 else OPT + '/usr/bin/i2pd'
 if os.environ.get('INSIDE') != '1':
     env = dict(os.environ, INSIDE='1', LD_LIBRARY_PATH=OPT + '/usr/lib/x86_64-linux-gnu')

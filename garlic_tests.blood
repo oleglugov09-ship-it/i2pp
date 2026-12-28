@@ -75,6 +75,18 @@ test "a conversation survives loss, disorder, repeats and many key changes" {
         // Память ограничена, хотя писем тридцать тысяч.
         assert bob.waiting.len() < 6000 && bob.sessions.len() == 1
 
+        // Долгое молчание: Алиса зовёт заново. Боб на это не ответил и говорит на прежних ключах — возвращается к ним и Алиса.
+        alice.open(bob.seal(to_alice, note("ok"), now)?, now)?
+        let sent = send.id
+        bob.open(alice.seal(to_bob, note("quiet"), now)?, now)?
+        now += SILENCE_MS + 1
+        alice.seal(to_bob, note("ignored"), now)?
+        assert alice.sessions[0].restarting
+        assert texts(alice.open(bob.seal(to_alice, note("still here"), now)?, now)?, mut stores)? == ["still here"]
+        assert !alice.sessions[0].restarting && alice.sessions[0].send is .Some(k) && k.id >= sent
+        assert texts(bob.open(alice.seal(to_bob, note("me too"), now)?, now)?, mut stores)? == ["me too"]
+        assert bob.sessions[0].invited is .None
+
         // Боб всё забыл: Алиса замечает молчание и начинает заново.
         let new_bob = Garlic.new(bob_is)
         now += 1000
@@ -83,6 +95,13 @@ test "a conversation survives loss, disorder, repeats and many key changes" {
         assert texts(new_bob.open(alice.seal(to_bob, note("back"), now)?, now)?, mut stores)? == ["back"]
         assert texts(alice.open(new_bob.seal(to_alice, note("yes"), now)?, now)?, mut stores)? == ["yes"]
         assert texts(new_bob.open(alice.seal(to_bob, note("fine"), now)?, now)?, mut stores)? == ["fine"]
+        // Боб позвал сам и пропал, не дочитав ответа: Алиса не отвечает в пустоту вечно, а зовёт заново.
+        let third = Garlic.new(bob_is)
+        alice.open(third.seal(to_alice, note("hello"), now)?, now)?
+        alice.seal(to_bob, note("lost reply"), now)?
+        now += SILENCE_MS + 1
+        let fourth = Garlic.new(bob_is)
+        assert texts(fourth.open(alice.seal(to_bob, note("again"), now)?, now)?, mut stores)? == ["again"]
         // И через десять минут тишины не остаётся ничего.
         now += IDLE_MS
         alice.tick(now)

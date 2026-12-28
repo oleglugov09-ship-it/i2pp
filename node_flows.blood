@@ -23,6 +23,8 @@ struct Flow {
     /// Меняется при каждом тайм-ауте потока: так пробуем другие туннели.
     route: u64
     seen_timeouts: u64
+    seen_repeats: u64
+    route_ms: u64
     stream: Stream
 }
 
@@ -41,10 +43,14 @@ enum FlowStage {
 struct Publishing { token: u32, tried: u64, until_ms: u64 }
 
 priv const MAX_FLOWS: u64 = 256
+/// Столько из них могут занять те, кто пришёл к нам сам: остальное — браузеру.
+priv const MAX_GUESTS: u64 = 192
 /// Столько потоков может открыть нам один собеседник.
 priv const MAX_FROM_ONE: u64 = 64
 priv const MAX_LEASE_SETS: u64 = 256
 priv const LOCAL_CHUNK: u64 = 65_536
+/// Из-за повторов меняем туннель не чаще.
+priv const ROUTE_MS: u64 = 1000
 priv const HEAD_MS: u64 = 30_000
 priv const SEARCH_MS: u64 = 40_000
 priv const FLOW_IDLE_MS: u64 = 5 * 60_000
@@ -71,11 +77,23 @@ fn Node.lease_found(mut n: Node, body: [u8], now: u64) {
     match n.lease_index(hash) {
         .Some(i) => { if l.published_s >= n.leases[i].published_s { n.leases[i] = l } }
         .None => {
-            if n.leases.len() >= MAX_LEASE_SETS { let _: Option<LeaseSet> = try n.leases.remove(0) }
+            // Нужные сейчас не трогаем: иначе незнакомцы вытеснили бы сайт, который мы читаем.
+            let spare: Option<u64> = .None
+            for i in 0..n.leases.len() { if spare is .None && !n.is_busy(n.leases[i].hash, false) { spare = .Some(i) } }
+            if n.leases.len() >= MAX_LEASE_SETS {
+                let .Some(i) = spare else { return }
+                let _: Option<LeaseSet> = try n.leases.remove(i)
+            }
             n.leases.push(l)
         }
     }
     n.wanted.retain(|w| !w.lease || w.key != hash)
+}
+
+/// Есть ли поток с этим получателем; `browser` — считать только те, что открыли мы.
+fn Node.is_busy(n: Node, site: [u8; 32], browser: bool) -> bool {
+    for f in n.flows { if f.site == site && f.stage != .Head && (f.browser || !browser) { return true } }
+    false
 }
 
 fn Node.lease_missing(mut n: Node, hash: [u8; 32]) {
@@ -94,8 +112,10 @@ fn Flow.refuse(mut f: Flow, page: std.bytes.Bytes) {
 /// Шифрует сообщение для `site` и отправляет его в один из туннелей получателя.
 fn Node.mail(mut n: Node, site: [u8; 32], message: Option<Clove>, route: u64, now: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.os.Errno } {
-    let .Some(l) = n.lease_index(site) else { return n.want(site, true, now) }
-    if n.leases[l].expires_s < now / 1000 + RENEW_S { n.want(site, true, now) }
+    // Гость сам присылает свежий LeaseSet, а искать его по чужой просьбе — работать на нападающего.
+    let search = n.is_busy(site, true)
+    let .Some(l) = n.lease_index(site) else { return if search { n.want(site, true, now) } }
+    if search && n.leases[l].expires_s < now / 1000 + RENEW_S { n.want(site, true, now) }
     let ways: Vec<Lease> = []
     for x in n.leases[l].leases { if x.ends_s > now / 1000 { ways.push(x) } }
     let exits = n.usable(false, now)
@@ -166,7 +186,7 @@ fn Node.new_flow(mut n: Node, fd: i32, browser: bool, connecting: bool, stage: F
     n.next_id += 1
     n.flows.push(Flow {
         id, fd: .Some(fd), browser, connecting, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), sent: 0, eof: false, watched: 0,
-        stage, site: stream.peer, port: stream.port, born_ms: now, active_ms: now, route: id, seen_timeouts: 0, stream: stream.clone(),
+        stage, site: stream.peer, port: stream.port, born_ms: now, active_ms: now, route: id, seen_timeouts: 0, seen_repeats: 0, route_ms: now, stream: stream.clone(),
     })
 }
 
@@ -183,7 +203,7 @@ fn Node.accept_browsers(mut n: Node, listener: i32, now: u64) needs { std.sys.Ne
 }
 
 /// Сообщение Data от владельца ключа `key`.
-fn Node.on_data(mut n: Node, key: [u8; 32], body: [u8], now: u64) needs { std.sys.Net, std.sys.Random } fails { std.os.Errno } {
+fn Node.on_data(mut n: Node, key: [u8; 32], body: [u8], now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.os.Errno } {
     let .Ok(.Some(data)) = (try open_stream_data(body)) else { return }
     let (port, d) = move data
     let .Ok(p) = (try parse_packet(d)) else { return }
@@ -203,8 +223,21 @@ fn Node.on_data(mut n: Node, key: [u8; 32], body: [u8], now: u64) needs { std.sy
     let .Some(l) = n.lease_index(stream.peer) else { return }
     if n.leases[l].key != key { return }
     let same: u64 = 0
-    for f in n.flows { if f.site == stream.peer { same += 1 } }
+    let guests: u64 = 0
+    let unproven: Option<u64> = .None
+    for i in 0..n.flows.len() {
+        if n.flows[i].browser { continue }
+        guests += 1
+        if n.flows[i].site == stream.peer { same += 1 }
+        if unproven is .None && n.flows[i].stream.rtt_ms == 0 { unproven = .Some(i) }
+    }
     if same >= MAX_FROM_ONE { return }
+    if guests >= MAX_GUESTS {
+        // Место уступает самый старый из тех, кто ни разу не подтвердил, что слышит нас.
+        let .Some(i) = unproven else { return }
+        n.hang_up(i)
+        let _: Option<Flow> = try n.flows.remove(i)
+    }
     let started: Option<(i32, bool)> = match (try std.sys.Net.connect_start(server)) {
         .Ok(.Connected { fd }) => .Some((std.os.into_raw(move fd), false))
         .Ok(.InProgress { fd }) => .Some((std.os.into_raw(move fd), true))
@@ -318,8 +351,13 @@ fn Node.pump(mut n: Node, i: u64, now: u64) -> bool needs { std.sys.Net, std.sys
     if n.flows[i].stage == .Farewell { if drained { return false } } else if n.flows[i].stage == .Talk {
         for p in n.flows[i].stream.poll(n.me, now) { n.mail_packet(i, p, now)? }
         let timeouts = n.flows[i].stream.timeouts
-        if timeouts > n.flows[i].seen_timeouts { n.flows[i].route += 1 }
+        let repeats = n.flows[i].stream.repeats
+        if timeouts > n.flows[i].seen_timeouts || (repeats > n.flows[i].seen_repeats && now > n.flows[i].route_ms + ROUTE_MS) {
+            n.flows[i].route += 1
+            n.flows[i].route_ms = now
+        }
         n.flows[i].seen_timeouts = timeouts
+        n.flows[i].seen_repeats = repeats
         let done = n.flows[i].stream.remote_closed || n.flows[i].stream.ended is .Some(_)
         if done && drained && n.flows[i].stream.ready.is_empty() { n.hang_up(i) }
         if n.flows[i].fd is .None {

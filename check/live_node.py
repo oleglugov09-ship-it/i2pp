@@ -5,10 +5,13 @@ import base64, hashlib, http.server, shutil, socket, socketserver, tempfile, thr
 COUNT = int(os.environ.get('ROUTERS', 8)); SIZE = int(os.environ.get('SIZE', 10_000_000))
 root = os.environ.get('KEEP') or tempfile.mkdtemp(); os.makedirs(root, exist_ok=True)
 www = root + '/www'; os.mkdir(www); blob = os.urandom(SIZE); open(www + '/big', 'wb').write(blob); open(www + '/small', 'w').write('привет\n')
+hits = []
 class Quiet(http.server.SimpleHTTPRequestHandler):
     def __init__(s, *a): super().__init__(*a, directory=www)
-    def log_message(s, *a): pass
-class Server(socketserver.ThreadingTCPServer): daemon_threads = True; allow_reuse_address = True; request_queue_size = 64
+    def log_message(s, *a): hits.append(a)
+class Server(socketserver.ThreadingTCPServer):
+    def handle_error(s, *a): pass  # Скачивания обрываем нарочно.
+    daemon_threads = True; allow_reuse_address = True; request_queue_size = 64
 threading.Thread(target=Server(('127.0.0.1', 8080), Quiet).serve_forever, daemon=True).start()
 
 SITE = '[site]\ntype = http\nhost = 127.0.0.1\nport = 8080\nkeys = site.dat\ninbound.length = 2\noutbound.length = 2\ninbound.quantity = 3\noutbound.quantity = 3\n'

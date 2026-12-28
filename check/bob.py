@@ -87,3 +87,34 @@ def tunnel_data(tid,layer,ivk,payload,iv=None,check=None,pad=None):
 def relay(d,tid,layer,ivk):
     """Следующий узел накладывает свой слой на чужое TunnelData."""
     iv1=ecb(ivk,d[4:20]); return tid+ecb(ivk,iv1)+Cipher(A.AES(layer),M.CBC(iv1)).encryptor().update(d[20:])
+
+class Alice(Bob):
+    """Звонящая сторона: те же ключи, наоборот."""
+    def __init__(s,static,ri,peer_static,rh,iv,eph=None): s.st,s.ri,s.ps,s.rh,s.iv,s.e=static,ri,peer_static,rh,iv,eph or os.urandom(32)
+    def request(s,net=99,pad=b'',ts=None,ver=2,m3=None):
+        n=H(b'Noise_XKaesobfse+hs2+hs3_25519_ChaChaPoly_SHA256'); s.ck=n; s.h=H(H(n)+s.ps); x=pub(s.e)
+        c=Cipher(A.AES(s.rh),M.CBC(s.iv)).encryptor().update(x); s.nextiv=c[16:]; s.mix(x); s.key(dh(s.e,s.ps)); s.m3=len(s.ri)+20
+        o=CP(s.k).encrypt(N(0),struct.pack('>BBHHHII',net,ver,len(pad),m3 or s.m3,0,int(time.time() if ts is None else ts),0),s.h); s.mix(o); s.mix(pad) if pad else None
+        return c+o+pad
+    def created(s,m):
+        y=Cipher(A.AES(s.rh),M.CBC(s.nextiv)).decryptor().update(m[:32]); s.mix(y); s.y=y; s.key(dh(s.e,y)); s.k2=s.k
+        o=CP(s.k).decrypt(N(0),m[32:64],s.h); s.mix(m[32:64]); return struct.unpack('>H',o[2:4])[0]
+    def pad2(s,p): s.mix(p) if p else None
+    def confirmed(s,ri=None):
+        sp=CP(s.k2).encrypt(N(1),pub(s.st),s.h); s.mix(sp); s.key(dh(s.st,s.y)); ri=ri or s.ri
+        r=CP(s.k).encrypt(N(0),b'\2'+struct.pack('>H',len(ri)+1)+b'\0'+ri,s.h); s.mix(r)
+        s.kab,s.kba=kdf(s.ck,b''); ask=hm(hm(s.ck,b''),b'ask\1'); sm=hm(hm(ask,s.h+b'siphash'),b'\1'); s.sab,s.sba=kdf(sm,b'')
+        # Наши кадры шифруются ключами направления «от Алисы к Бобу».
+        s.kab,s.kba,s.sab,s.sba=s.kba,s.kab,s.sba,s.sab; s.ia,s.ib,s.na,s.nb=s.sab[16:24],s.sba[16:24],0,0; return sp+r
+
+def seal_build(hops):
+    """Просьба о туннеле: hops — (ключ шифрования узла, хеш, открытый текст записи 154 байта)."""
+    out=bytes([len(hops)])
+    for enc,rh,plain in hops:
+        e=os.urandom(32); ck=b'Noise_N_25519_ChaChaPoly_SHA256\0'; h=H(H(H(ck)+enc)+pub(e)); ck,k=kdf(ck,dh(e,enc)); out+=rh[:16]+pub(e)+CP(k).encrypt(N(0),plain,h)
+    return out
+def i2p64(s): return base64.b64decode(s,b'-~')
+def blocks(d):
+    out=[]
+    while len(d)>=3: n=struct.unpack('>H',d[1:3])[0]; out.append((d[0],d[3:3+n])); d=d[3+n:]
+    return out
