@@ -1,7 +1,7 @@
-/// NTCP2 со стороны того, кто звонит: рукопожатие Noise XK и кадры после него. Только байты, без сети и часов.
+/// NTCP2: рукопожатие Noise XK с обеих сторон и кадры после него. Только байты, без сети и часов.
 /// Формат: https://i2p.net/en/docs/specs/ntcp2/
 ///
-/// Алиса (мы) -> Боб: SessionRequest   — эфемерный ключ и настройки.
+/// Алиса -> Боб: SessionRequest   — эфемерный ключ и настройки.
 /// Боб -> Алиса:      SessionCreated   — его эфемерный ключ; Боб доказал, что владеет ключом из своей визитки.
 /// Алиса -> Боб:      SessionConfirmed — наш постоянный ключ и наша визитка.
 namespace i2pp
@@ -182,12 +182,104 @@ pub fn Ntcp2Handshake.confirm(mut hs: Ntcp2Handshake, padding: [u8], mut out: st
     hs.noise.seal(1, std.crypto.x25519_public(hs.static_key), mut out)?
     hs.noise.mix_key(hs.static_key, hs.remote_ephemeral)?
     hs.noise.seal(0, hs.confirm, mut out)?
+    let (to_bob, to_alice) = hs.noise.directions()
+    Ntcp2Session { send: to_bob, receive: to_alice }
+}
 
-    let (key_ab, key_ba) = hkdf_2(hs.noise.ck, b"", b"")
-    let ask = hmac(hmac(hs.noise.ck, b"", b""), b"ask", b"\x01")
-    let sip = hmac(hmac(ask, hs.noise.h, b"siphash"), b"\x01", b"")
+/// Ключи сеанса из законченного рукопожатия: к Бобу и к Алисе.
+fn Noise.directions(n: Noise) -> (Direction, Direction) {
+    let (key_ab, key_ba) = hkdf_2(n.ck, b"", b"")
+    let ask = hmac(hmac(n.ck, b"", b""), b"ask", b"\x01")
+    let sip = hmac(hmac(ask, n.h, b"siphash"), b"\x01", b"")
     let (sip_ab, sip_ba) = hkdf_2(sip, b"", b"")
-    Ntcp2Session { send: Direction.new(key_ab, sip_ab), receive: Direction.new(key_ba, sip_ba) }
+    (Direction.new(key_ab, sip_ab), Direction.new(key_ba, sip_ba))
+}
+
+/// То, по чему нас узнаёт звонящий.
+@derive(Copy)
+pub struct Ntcp2Door { pub hash: [u8; 32], pub static_key: [u8; 32], pub iv: [u8; 16], pub net_id: u8 }
+
+/// Рукопожатие со стороны Боба.
+@derive(Copy)
+pub struct Ntcp2Answer {
+    noise: Noise
+    door: Ntcp2Door
+    ephemeral: [u8; 32]
+    remote_ephemeral: [u8; 32]
+    aes_iv: [u8; 16]
+    /// Длина SessionConfirmed, обещанная Алисой.
+    pub confirmed_len: u64
+}
+
+pub const REQUEST_LEN: u64 = 64
+/// Ключ Алисы с кодом подлинности.
+priv const CONFIRMED_KEY: u64 = 48
+
+/// Принимает первые [[REQUEST_LEN]] байт SessionRequest. Возвращает ещё и размер заполнения, которое придёт следом.
+pub fn Ntcp2Answer.start(door: Ntcp2Door, d: [u8], now_s: u64) -> (Ntcp2Answer, u64) fails { Ntcp2Error } {
+    if d.len != REQUEST_LEN { fail .BadLength }
+    let aes_iv = door.iv
+    let public = bytes_32(d, 0)
+    Aes256.new(door.hash).cbc_decrypt(mut aes_iv, mut public)
+    // Старшим битом просят постквантовое рукопожатие, его у нас нет.
+    if public[31] & 0x80 != 0 { fail .WeakKey }
+    let noise = Noise.new(std.crypto.x25519_public(door.static_key))
+    noise.mix_hash(public)
+    noise.mix_key(door.static_key, public)?
+    let options = aead_open(noise.k, 0, noise.h, d[32..64])?
+    noise.mix_hash(d[32..64])
+    if (options.byte(0) != 0 && options.byte(0) != door.net_id) || options.byte(1) != 2 { fail .NotAuthentic }
+    let padding = std.bytes.load_u16_be(options, 2).to_u64()
+    let confirmed = std.bytes.load_u16_be(options, 4).to_u64()
+    if padding > MAX_PADDING || confirmed < TAG { fail .BadLength }
+    let theirs = std.bytes.load_u32_be(options, 8).to_u64()
+    let skew = if theirs > now_s { theirs - now_s } else { now_s - theirs }
+    if skew > MAX_SKEW_S { fail .ClockSkew }
+    (Ntcp2Answer { noise, door, ephemeral: [0; 32], remote_ephemeral: public, aes_iv, confirmed_len: CONFIRMED_KEY + confirmed }, padding)
+}
+
+/// Учитывает заполнение SessionRequest и дописывает SessionCreated в `out`. `ephemeral` — свежие случайные байты.
+pub fn Ntcp2Answer.created(
+    mut a: Ntcp2Answer,
+    their_padding: [u8],
+    ephemeral: [u8; 32],
+    padding: [u8],
+    now_s: u64,
+    mut out: std.bytes.Bytes,
+) fails { Ntcp2Error } {
+    if padding.len > MAX_PADDING { fail .BadLength }
+    if their_padding.len > 0 { a.noise.mix_hash(their_padding) }
+    a.ephemeral = ephemeral
+    let public = std.crypto.x25519_public(ephemeral)
+    a.noise.mix_hash(public)
+    a.noise.mix_key(ephemeral, a.remote_ephemeral)?
+    let hidden = public
+    Aes256.new(a.door.hash).cbc_encrypt(mut a.aes_iv, mut hidden)
+    out.push_bytes(hidden)
+    let options = std.bytes.Bytes.new()
+    options.push_u16_be(0)
+    options.push_u16_be(padding.len.to_u16())
+    options.push_u32_be(0)
+    options.push_u32_be(now_s.to_u32())
+    options.push_u32_be(0)
+    a.noise.seal(0, options, mut out)?
+    if padding.len > 0 {
+        out.push_bytes(padding)
+        a.noise.mix_hash(padding)
+    }
+}
+
+/// Принимает SessionConfirmed. Возвращает сеанс, постоянный ключ Алисы и блоки, среди которых её визитка: чей это ключ,
+/// обязан проверить вызывающий.
+pub fn Ntcp2Answer.confirmed(mut a: Ntcp2Answer, d: [u8]) -> (Ntcp2Session, [u8; 32], std.bytes.Bytes) fails { Ntcp2Error } {
+    if d.len != a.confirmed_len { fail .BadLength }
+    let theirs = bytes_32(aead_open(a.noise.k, 1, a.noise.h, d[0..CONFIRMED_KEY])?, 0)
+    a.noise.mix_hash(d[0..CONFIRMED_KEY])
+    a.noise.mix_key(a.ephemeral, theirs)?
+    let blocks = aead_open(a.noise.k, 0, a.noise.h, d[CONFIRMED_KEY..d.len])?
+    a.noise.mix_hash(d[CONFIRMED_KEY..d.len])
+    let (to_bob, to_alice) = a.noise.directions()
+    (Ntcp2Session { send: to_alice, receive: to_bob }, theirs, blocks)
 }
 
 /// Одно направление сеанса: шифр кадров и маска для их длин.
@@ -209,6 +301,7 @@ fn Direction.next_mask(mut d: Direction) -> u16 {
     (d.mask & 0xffff).to_u16()
 }
 
+@derive(Copy)
 pub struct Ntcp2Session { send: Direction, receive: Direction }
 
 /// Дописывает в `out` кадр с готовыми блоками.

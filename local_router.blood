@@ -1,9 +1,13 @@
-/// Наш роутер: ключи и подписанная визитка. Адрес не публикуем, поэтому соединяться с нами нельзя, можем только мы.
+/// Наш роутер: ключи и подписанная визитка.
 namespace i2pp
 
 pub struct LocalRouter {
     /// Секретный ключ X25519 для NTCP2. Публичная половина лежит в визитке как `s`.
     static_key: [u8; 32]
+    /// Секретный ключ X25519, которым открываются просьбы о туннелях через нас.
+    secret: [u8; 32]
+    /// Прячет первые байты рукопожатий с нами; лежит в визитке как `i`.
+    iv: [u8; 16]
     pub info: std.bytes.Bytes
 }
 
@@ -34,12 +38,23 @@ fn bytes_32(d: [u8], at: u64) -> [u8; 32] requires at + 32 <= d.len {
     out
 }
 
-/// Создаёт роутер из случайных байт: 32 — ключ подписи, 32 — ключ NTCP2, 32 — ключ шифрования, 320 — заполнение.
+/// Роутер без адреса: соединяться с ним нельзя, может только он сам.
 pub fn LocalRouter.new(random: [u8], now_ms: u64, net_id: u8) -> LocalRouter requires random.len == LOCAL_ROUTER_SEED {
+    LocalRouter.at(random, .None, now_ms, net_id)
+}
+
+/// Создаёт роутер из случайных байт: 32 — ключ подписи, 32 — ключ NTCP2, 32 — ключ шифрования, 320 — заполнение.
+/// `place` — адрес и порт, на которых ждём соединений. Из тех же байт всегда выходит тот же роутер с новой датой.
+pub fn LocalRouter.at(random: [u8], place: Option<(str, u16)>, now_ms: u64, net_id: u8) -> LocalRouter
+    requires random.len == LOCAL_ROUTER_SEED {
     let signing = bytes_32(random, 0)
     let static_key = bytes_32(random, 32)
+    let secret = bytes_32(random, 64)
+    let iv: [u8; 16] = [0; 16]
+    let mixed = sha256_2(random[0..64], b"iv")
+    for i in 0..16 { iv[i] = mixed[i] }
     let b = std.bytes.Bytes.new()
-    b.push_bytes(std.crypto.x25519_public(bytes_32(random, 64)))
+    b.push_bytes(std.crypto.x25519_public(secret))
     b.push_bytes(random[96..416])
     b.push_bytes(std.crypto.ed25519_public(signing))
     b.push_byte(CERT_KEY)
@@ -52,13 +67,23 @@ pub fn LocalRouter.new(random: [u8], now_ms: u64, net_id: u8) -> LocalRouter req
     b.push_u64_be(0)
     put_text(mut b, "NTCP2")
     let public_text = i2p_base64(std.crypto.x25519_public(static_key))
-    put_mapping(mut b, [("s", public_text), ("v", "2")])
+    let caps = match place {
+        .Some((host, port)) => {
+            put_mapping(mut b, [("host", host.clone()), ("i", i2p_base64(iv)), ("port", "$port"), ("s", public_text), ("v", "2")])
+            // R — доступен, O — средняя полоса: через нас можно строить туннели.
+            "OR"
+        }
+        .None => {
+            put_mapping(mut b, [("s", public_text), ("v", "2")])
+            // U — недоступен извне, L — самая низкая полоса: пусть никто не строит через нас туннели.
+            "LU"
+        }
+    }
     b.push_byte(0)
-    // U — недоступен извне, L — самая низкая полоса: пусть никто не строит через нас туннели.
-    put_mapping(mut b, [("caps", "LU"), ("netId", "$net_id"), ("router.version", "0.9.71")])
+    put_mapping(mut b, [("caps", caps), ("netId", "$net_id"), ("router.version", "0.9.71")])
     let signature = std.crypto.ed25519_sign_bytes(signing, b.view_of())
     b.push_bytes(signature)
-    LocalRouter { static_key, info: move b }
+    LocalRouter { static_key, secret, iv, info: move b }
 }
 
 /// Хеш RouterIdentity: ключи и сертификат, первые 391 байт визитки.

@@ -1,0 +1,195 @@
+/// Чужие туннели через нас: читаем свою запись в просьбе, отвечаем, потом накладываем свой слой и передаём дальше.
+/// Откуда туннель и куда он ведёт, мы не знаем: только соседей.
+namespace i2pp
+
+/// Кем мы стоим в чужом туннеле.
+@derive(Copy, Eq)
+enum Place { Gateway, Middle, Exit }
+
+struct Transit {
+    id: u32
+    next: [u8; 32]
+    next_id: u32
+    place: Place
+    layer: Layer
+    /// Кто попросил; у шлюза и выхода это не хозяин, а просто сосед.
+    asked_by: [u8; 32]
+    until_ms: u64
+    assembler: Assembler
+}
+
+/// Сообщение, которое надо отправить роутеру `to`.
+pub struct Outgoing { pub to: [u8; 32], pub kind: u8, pub id: u32, pub body: std.bytes.Bytes }
+
+pub struct Transits {
+    list: Vec<Transit>
+    /// Сколько туннелей согласны держать; ноль — никаких.
+    max: u64
+    /// Сколько байт в секунду согласны передать.
+    rate: u64
+    /// Неистраченная полоса, не больше секундной.
+    budget: u64
+    refilled_ms: u64
+    /// Всего передано байт.
+    pub passed: u64
+}
+
+/// Код отказа «нет свободной полосы»; настоящую причину не называем.
+priv const REFUSED: u8 = 30
+/// Один сосед не должен занять все места.
+priv const NEIGHBOUR_SHARE: u64 = 4
+priv const TRANSIT_LIFE_MS: u64 = 610_000
+/// Запись без адреса, ключа и кода подлинности.
+priv const PLAIN: u64 = RECORD - 16 - 32 - 16
+/// Ответ узла: пустой список настроек, заполнение, решение.
+priv const ANSWER: u64 = RECORD - 16
+/// Случайные байты для [[Transits.build]].
+pub const ANSWER_RANDOM: u64 = ANSWER + 4
+
+pub fn Transits.new(max: u64, rate: u64, now_ms: u64) -> Transits {
+    Transits { list: [], max, rate, budget: rate, refilled_ms: now_ms, passed: 0 }
+}
+
+pub fn Transits.count(t: Transits) -> u64 { t.list.len() }
+
+pub fn Transits.tick(mut t: Transits, now_ms: u64) { t.list.retain(|x| now_ms < x.until_ms) }
+
+/// Есть ли полоса ещё на `n` байт; если есть, тратит её.
+fn Transits.spend(mut t: Transits, n: u64, now_ms: u64) -> bool {
+    let passed_ms = std.num.min(now_ms.saturating_sub(t.refilled_ms), 1000)
+    if passed_ms > 0 {
+        t.budget = std.num.min(t.budget + t.rate * passed_ms / 1000, t.rate)
+        t.refilled_ms = now_ms
+    }
+    if t.budget < n { return false }
+    t.budget -= n
+    t.passed += n
+    true
+}
+
+/// Просьба о туннеле с телом `d` от соседа `from`. `.None` — просьба не нам или испорчена.
+pub fn Transits.build(mut t: Transits, d: [u8], from: [u8; 32], us: [u8; 32], secret: [u8; 32], now_ms: u64, random: [u8]) -> Option<Outgoing>
+    fails { Malformed, Ntcp2Error } requires random.len == ANSWER_RANDOM {
+    if d.len == 0 || d[0] == 0 || d[0] > 8 || d.len != 1 + d[0].to_u64() * RECORD { fail Malformed { at: 0 } }
+    let count = d[0].to_u64()
+    let mine: Option<u64> = .None
+    for slot in 0..count { if d[1 + slot * RECORD..1 + slot * RECORD + 16] == us[0..16] { mine = .Some(slot) } }
+    let .Some(slot) = mine else { return .None }
+    let at = 1 + slot * RECORD
+    let public = bytes_32(d, at + 16)
+    let noise = Noise.for_record(std.crypto.x25519_public(secret))
+    noise.mix_hash(public)
+    noise.mix_key(secret, public)?
+    let plain = aead_open(noise.k, 0, noise.h, d[at + 48..at + RECORD])?
+    noise.mix_hash(d[at + 48..at + RECORD])
+    if plain.len() != PLAIN { fail Malformed { at } }
+
+    let id = std.bytes.load_u32_be(plain, 0)
+    let next_id = std.bytes.load_u32_be(plain, 4)
+    let next = bytes_32(plain, 8)
+    let flag = plain.byte(40)
+    let asked_min = std.bytes.load_u32_be(plain, 44).to_u64()
+    let answer_id = std.bytes.load_u32_be(plain, 52)
+    let place: Place = if flag & 0x80 != 0 { .Gateway } else if flag & 0x40 != 0 { .Exit } else { .Middle }
+    let now_min = now_ms / 60_000
+    // Шлюз и выход сразу, чужой шифр, петля на нас самих, повтор давней просьбы.
+    if id == 0 || next_id == 0 || flag & 0xc0 == 0xc0 || plain.byte(43) != 0 { fail Malformed { at } }
+    if (next == us && place != .Exit) || asked_min > now_min + 5 || asked_min + 5 < now_min { fail Malformed { at } }
+
+    let (ck, reply_key) = hkdf_2(noise.ck, b"", b"SMTunnelReplyKey")
+    let (iv_key, layer_key) = hkdf_2(ck, b"", b"SMTunnelLayerKey")
+    let envelope_key: [u8; 32] = [0; 32]
+    let envelope_tag: [u8; 32] = [0; 32]
+    if place == .Exit {
+        let (longer, exit_iv_key) = hkdf_2(iv_key, b"", b"TunnelLayerIVKey")
+        let (tag, key) = hkdf_2(longer, b"", b"RGarlicKeyAndTag")
+        iv_key = exit_iv_key
+        envelope_key = key
+        envelope_tag = tag
+    }
+
+    let same: u64 = 0
+    for x in t.list {
+        // Номер занят: повтор той же просьбы или чья-то ошибка.
+        if x.id == id { return .None }
+        if x.asked_by == from { same += 1 }
+    }
+    let accepted = t.list.len() < t.max && same < std.num.max(t.max / NEIGHBOUR_SHARE, 1)
+    if accepted {
+        t.list.push(Transit {
+            id, next, next_id, place, layer: Layer { data: Aes256.new(layer_key), iv: Aes256.new(iv_key) }, asked_by: from,
+            until_ms: now_ms + TRANSIT_LIFE_MS, assembler: Assembler { waiting: [] },
+        })
+    }
+
+    let answer = std.bytes.Bytes.new()
+    answer.push_u16_be(0)
+    answer.push_bytes(random[0..ANSWER - 3])
+    answer.push_byte(if accepted { 0 } else { REFUSED })
+    let body = std.bytes.Bytes.new()
+    body.push_byte(d[0])
+    for i in 0..count {
+        let from = 1 + i * RECORD
+        if i == slot { aead_seal(reply_key, slot, noise.h, answer, mut body)? }
+        else { body.push_bytes(Expected { h: noise.h, reply_key, slot }.mask(i, d[from..from + RECORD])?) }
+    }
+    if place != .Exit { return .Some(Outgoing { to: next, kind: SHORT_TUNNEL_BUILD, id: answer_id, body: move body }) }
+
+    // Ответ уйдёт через чужой входящий туннель, поэтому едет в конверте, который откроет только хозяин.
+    let clove = std.bytes.Bytes.new()
+    put_clove(OUTBOUND_BUILD_REPLY, answer_id, now_ms, body, mut clove)
+    let sealed = std.bytes.Bytes.new()
+    sealed.push_u32_be((clove.len() + 24).to_u32())
+    sealed.push_bytes(envelope_tag[0..8])
+    aead_seal(envelope_key, 0, envelope_tag[0..8], clove, mut sealed)?
+    let id = std.bytes.load_u32_be(random, ANSWER)
+    .Some(Outgoing { to: next, kind: TUNNEL_GATEWAY, id, body: gateway_body(next_id, full_message(GARLIC, id, now_ms, sealed)) })
+}
+
+fn Transits.find(t: Transits, d: [u8]) -> Option<u64> {
+    if d.len < 4 { return .None }
+    let id = std.bytes.load_u32_be(d, 0)
+    for i in 0..t.list.len() { if t.list[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// TunnelData с телом `d`. `.None` — такого туннеля у нас нет.
+pub fn Transits.data(mut t: Transits, d: [u8], now_ms: u64) -> Option<Vec<Outgoing>> fails { Malformed } {
+    let .Some(i) = t.find(d) else { return .None }
+    if d.len != TUNNEL_DATA_LEN || t.list[i].place == .Gateway { fail Malformed { at: 0 } }
+    if !t.spend(d.len, now_ms) { return .Some([]) }
+    let (iv, data) = parts_of(d)
+    t.list[i].layer.cover(mut iv, mut data)
+    let list: Vec<Outgoing> = []
+    if t.list[i].place == .Middle {
+        // Номер сообщения для следующего узла новый, иначе по нему связали бы соседей. Берём его из шифра.
+        list.push(Outgoing { to: t.list[i].next, kind: TUNNEL_DATA, id: std.bytes.load_u32_be(iv, 0), body: data_message(t.list[i].next_id, iv, data) })
+        return .Some(list)
+    }
+    for (to, m) in t.list[i].assembler.take(unpack(iv, data)?)? {
+        match to {
+            .Here => ()
+            .ToRouter(hash) => list.push(Outgoing { to: hash, kind: m.kind, id: m.id, body: m.body.clone() })
+            .ToTunnel(hash, id) => list.push(Outgoing { to: hash, kind: TUNNEL_GATEWAY, id: m.id, body: gateway_body(id, full_message(m.kind, m.id, now_ms, m.body)) })
+        }
+    }
+    .Some(list)
+}
+
+/// TunnelGateway с телом `d`: просьба провести сообщение по туннелю, у которого мы шлюз. `random` — свежие байты на
+/// каждый кусок; `.None` — такого туннеля у нас нет.
+pub fn Transits.enter(mut t: Transits, d: [u8], now_ms: u64) -> Option<Vec<Outgoing>>
+    needs { std.sys.Random } fails { Malformed, std.os.Errno } {
+    let .Some(i) = t.find(d) else { return .None }
+    if d.len < 6 + 16 || d.len > 60_022 || std.bytes.load_u16_be(d, 4).to_u64() + 6 != d.len || t.list[i].place != .Gateway {
+        fail Malformed { at: 0 }
+    }
+    let list: Vec<Outgoing> = []
+    for payload in fragments(.Here, std.bytes.load_u32_be(d, 7), d[6..d.len]) {
+        if !t.spend(TUNNEL_DATA_LEN, now_ms) { break }
+        let (iv, data) = pack(payload, std.sys.Random.bytes(SEAL_RANDOM)?)
+        t.list[i].layer.cover(mut iv, mut data)
+        list.push(Outgoing { to: t.list[i].next, kind: TUNNEL_DATA, id: std.bytes.load_u32_be(iv, 0), body: data_message(t.list[i].next_id, iv, data) })
+    }
+    .Some(list)
+}

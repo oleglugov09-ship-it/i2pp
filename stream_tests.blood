@@ -1,0 +1,170 @@
+namespace i2pp
+
+/// Воспроизводимая случайность: xorshift.
+priv struct Dice { x: u64 }
+priv fn Dice.roll(mut d: Dice, n: u64) -> u64 {
+    d.x = d.x ^ (d.x << 13)
+    d.x = d.x ^ (d.x >> 7)
+    d.x = d.x ^ (d.x << 17)
+    d.x % n
+}
+
+/// Два конца потока и сеть между ними: пакет теряется, задерживается, приходит дважды.
+priv struct Lossy { alice: Stream, bob: Vec<Stream>, air: Vec<(u64, bool, std.bytes.Bytes)>, dice: Dice, loss: u64, sent: u64 }
+
+priv fn Lossy.put(mut t: Lossy, to_bob: bool, list: [std.bytes.Bytes], now: u64) {
+    for p in list {
+        t.sent += 1
+        if t.dice.roll(100) < t.loss { continue }
+        t.air.push((now + 20 + t.dice.roll(30), to_bob, p.clone()))
+        if t.dice.roll(20) == 0 { t.air.push((now + 20 + t.dice.roll(90), to_bob, p.clone())) }
+    }
+}
+
+priv fn Lossy.step(mut t: Lossy, a: Destination, b: Destination, now: u64) fails { Malformed } {
+    let key: [u8; 32] = [3; 32]
+    let air = t.air.clone()
+    t.air = []
+    for (when, to_bob, d) in air {
+        if when > now {
+            t.air.push((when, to_bob, d.clone()))
+            continue
+        }
+        let p = parse_packet(d)?
+        if !to_bob { t.alice.receive(p, d, now)? } else {
+            if t.bob.is_empty() && Stream.accept(p, d, 222, b.hash, key, 80)? is .Some(s) { t.bob.push(s.clone()) }
+            if !t.bob.is_empty() { t.bob[0].receive(p, d, now)? }
+        }
+    }
+    let out = t.alice.poll(a, now)
+    t.put(true, out, now)
+    if !t.bob.is_empty() {
+        let out = t.bob[0].poll(b, now)
+        t.put(false, out, now)
+    }
+}
+
+priv fn pattern(from: u64, n: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for i in from..from + n { b.push_byte(((i * 31 + i / 256) & 0xff).to_u8()) }
+    b
+}
+
+/// Алиса просит, Боб присылает `total` байт и закрывает поток.
+priv fn download(total: u64, loss: u64, seed: u64) -> (u64, u64) fails { Malformed } {
+    let a = someone(1)
+    let b = someone(2)
+    let key: [u8; 32] = [3; 32]
+    let t = Lossy { alice: Stream.open(111, b.hash, key, 80), bob: [], air: [], dice: Dice { x: seed }, loss, sent: 0 }
+    t.alice.write(pattern(0, 3000))
+    let now: u64 = 1000
+    let asked: u64 = 0
+    let written: u64 = 0
+    let got: u64 = 0
+    while t.alice.ended is .None && now < 4_000_000 {
+        t.step(a, b, now)?
+        if !t.bob.is_empty() {
+            if t.bob[0].ready.len() > 0 {
+                assert t.bob[0].ready.view_of() == pattern(asked, t.bob[0].ready.len()).view_of()
+                asked += t.bob[0].ready.len()
+                let n = t.bob[0].ready.len()
+                t.bob[0].took(n)
+            }
+            if asked == 3000 {
+                let n = std.num.min(t.bob[0].room(), total - written)
+                t.bob[0].write(pattern(written, n))
+                written += n
+                if written == total { t.bob[0].finish() }
+            }
+        }
+        // Читатель медленный: иногда не забирает ничего.
+        if t.dice.roll(4) == 0 && t.alice.ready.len() > 0 {
+            assert t.alice.ready.view_of() == pattern(got, t.alice.ready.len()).view_of()
+            got += t.alice.ready.len()
+            let n = t.alice.ready.len()
+            t.alice.took(n)
+        }
+        assert t.alice.early.len() <= 256 && t.alice.ready.len() <= MAX_READY + 256 * MAX_PAYLOAD
+        now += 10
+    }
+    got += t.alice.ready.len()
+    assert t.alice.ended == .Some(.Closed) && t.alice.remote_closed
+    assert got == total
+    (now, t.sent)
+}
+
+test "downloads survive loss, delay, repeats and disorder" {
+    for seed in 1..6 {
+        let (_, clean) = download(400_000, 0, seed * 7919)?
+        let (_, lossy) = download(400_000, 10, seed * 104_729)?
+        // Без потерь лишних пакетов почти нет, с потерями — в меру.
+        assert clean < 700 && lossy < 1300
+        download(60_000, 30, seed * 15_485_863)?
+        download(0, 20, seed * 32_452_843)?
+    }
+}
+
+test "a silent peer ends the stream" {
+    let us = someone(1)
+    let hash: [u8; 32] = [5; 32]
+    let s = Stream.open(1, hash, hash, 80)
+    let now: u64 = 0
+    let sent: u64 = 0
+    while s.ended is .None {
+        sent += s.poll(us, now).len()
+        now += 100
+        assert now < 200_000
+    }
+    assert s.ended == .Some(.TimedOut) && sent == MAX_TIMEOUTS + 1
+}
+
+priv fn accept_raw(d: [u8], us: [u8; 32]) -> Option<Stream> fails { Malformed } { Stream.accept(parse_packet(d)?, d, 1, us, us, 80)? }
+
+test "first packets that are forged, misdirected or changed open nothing" {
+    let a = someone(1)
+    let b = someone(2)
+    let key: [u8; 32] = [3; 32]
+    let s = Stream.open(111, b.hash, key, 80)
+    s.write(b"GET /")
+    let list = s.poll(a, 0)
+    let d = list[0].view_of()
+    let .Some(there) = Stream.accept(parse_packet(d)?, d, 1, b.hash, key, 80)? else { fail std.Malformed { at: 0 } }
+    assert there.peer == a.hash && there.their_id == 111
+    assert Stream.accept(parse_packet(d)?, d, 1, a.hash, key, 80)? is .None
+    for i in 0..d.len {
+        let bad = std.bytes.Bytes.new()
+        bad.push_bytes(d)
+        bad.set(i, d[i] ^ 1)
+        let got: Option<Option<Stream>> = try accept_raw(bad, b.hash)
+        assert got is .None || got is .Some(.None)
+        let cut: Option<Option<Stream>> = try accept_raw(d[0..i], b.hash)
+        assert cut is .None || cut is .Some(.None)
+    }
+}
+
+test "garbage does not break an open stream" {
+    let us = someone(1)
+    let hash: [u8; 32] = [5; 32]
+    let dice = Dice { x: 77 }
+    for _ in 0..200 {
+        let s = Stream.new(1, 2, hash, hash, 80, true)
+        s.write(pattern(0, 20_000))
+        for step in 0..60 {
+            let b = std.bytes.Bytes.new()
+            b.push_u32_be(1)
+            b.push_u32_be(2)
+            for _ in 0..dice.roll(60) { b.push_byte(if dice.roll(3) == 0 { dice.roll(256).to_u8() } else { dice.roll(4).to_u8() }) }
+            if (try parse_packet(b)) is .Ok(p) { let _: Option<()> = try s.receive(p, b, step * 50) }
+            s.poll(us, step * 50)
+            assert s.early.len() <= 256 && s.flying.len() <= MAX_WINDOW
+        }
+    }
+}
+
+test "the gzip wrapper carries ports and refuses other protocols" {
+    let d = stream_data(b"hello", 80)
+    let .Some((port, packet)) = open_stream_data(d)? else { fail std.Malformed { at: 0 } }
+    assert port == 80 && packet.view_of() == std.bytes.of_str("hello").view_of()
+    d.set(13, 17)
+    assert open_stream_data(d)? is .None
+}

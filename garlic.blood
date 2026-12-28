@@ -482,10 +482,42 @@ fn put_next_key(flag: u8, id: u64, step: KeyStep, mut out: std.bytes.Bytes) {
     if step.fresh { out.push_bytes(std.crypto.x25519_public(step.secret)) }
 }
 
-/// Забывает просроченное. Возвращает ключи тех, кому мы должны служебные блоки, а сказать больше нечего.
-pub fn Garlic.tick(mut g: Garlic, now_ms: u64) -> Vec<[u8; 32]> {
+/// Ключи тех, кому мы должны служебные блоки.
+pub fn Garlic.owed(g: Garlic) -> Vec<[u8; 32]> {
+    let list: Vec<[u8; 32]> = []
+    for i in 0..g.sessions.len() {
+        let answering = g.sessions[i].next_receive is .Some(k) && k.pending
+        if g.sessions[i].send is .Some(_) && (answering || !g.sessions[i].acks.is_empty()) { list.push(g.sessions[i].peer) }
+    }
+    list
+}
+
+/// Конверт для роутера с ключом `peer`: одно сообщение, отправитель безымянный.
+pub fn seal_for_router(peer: [u8; 32], c: Clove, random: [u8], now_ms: u64) -> std.bytes.Bytes fails { Ntcp2Error } requires random.len == 32 {
+    let plain = std.bytes.Bytes.new()
+    plain.push_byte(BLOCK_DATE_TIME)
+    plain.push_u16_be(4)
+    plain.push_u32_be((now_ms / 1000).to_u32())
+    put_clove(c.kind, c.id, now_ms, c.body, mut plain)
+    seal_once(peer, plain, random)?
+}
+
+fn seal_once(peer: [u8; 32], plain: [u8], random: [u8]) -> std.bytes.Bytes fails { Ntcp2Error } requires random.len == 32 {
+    let secret = bytes_32(random, 0)
+    let public = std.crypto.x25519_public(secret)
+    let noise = Noise.for_record(peer)
+    noise.mix_hash(public)
+    noise.mix_key(secret, peer)?
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be((plain.len + 48).to_u32())
+    out.push_bytes(public)
+    noise.seal(0, plain, mut out)?
+    out
+}
+
+/// Забывает просроченное.
+pub fn Garlic.tick(mut g: Garlic, now_ms: u64) {
     g.sessions.retain(|s| now_ms < s.received_ms + IDLE_MS)
-    let owed: Vec<[u8; 32]> = []
     // Живые цепочки: сеанс, цепочка, самая старая метка, которую ещё ждём.
     let alive: Map<(u64, u64), u64> = Map.new()
     let known: Set<u64> = Set.new()
@@ -495,13 +527,10 @@ pub fn Garlic.tick(mut g: Garlic, now_ms: u64) -> Vec<[u8; 32]> {
         g.sessions[i].receiving = receiving
         known.insert(g.sessions[i].id)
         for r in g.sessions[i].receiving { alive.insert((g.sessions[i].id, r.tags.id), r.used.saturating_sub(MAX_BEHIND)) }
-        let answering = g.sessions[i].next_receive is .Some(k) && k.pending
-        if g.sessions[i].send is .Some(_) && (answering || !g.sessions[i].acks.is_empty()) { owed.push(g.sessions[i].peer) }
     }
     g.waiting.retain { _, w => match w {
         .Once(_, until) => now_ms < until
         .Reply(id, _, until) => now_ms < until && known.contains(id)
         .Data(id, set, t) => match alive.lookup((id, set)) { .Some(from) => t.index >= from, .None => false }
     } }
-    owed
 }

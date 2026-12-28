@@ -1,0 +1,135 @@
+/// Соединение NTCP2 без сокета: принимает байты в любой нарезке, отдаёт кадры. Обе стороны рукопожатия.
+namespace i2pp
+
+/// Чего ждём следующим.
+@derive(Copy, Eq)
+enum Stage { Request, RequestPadding, Created, CreatedPadding, Confirmed, Length, Frame }
+
+pub struct Wire {
+    stage: Stage
+    /// Сколько байт нужно, чтобы двинуться дальше.
+    wants: u64
+    asking: Option<Ntcp2Handshake>
+    door: Option<Ntcp2Door>
+    answering: Option<Ntcp2Answer>
+    session: Option<Ntcp2Session>
+    /// Свежие случайные байты на одно рукопожатие.
+    random: [u8; 64]
+    inbox: std.bytes.Bytes
+    /// Начало непрочитанного в `inbox`.
+    at: u64
+    pub outbox: std.bytes.Bytes
+    pub received: u64
+}
+
+pub enum Heard {
+    /// Нам позвонили; первые байты приветствия, чтобы узнать повтор. Ответ уйдёт при следующем [[Wire.next]].
+    Greeting(u64)
+    /// Собеседник назвался: его постоянный ключ и блоки с визиткой. Соответствуют ли они друг другу, не проверено.
+    Caller([u8; 32], std.bytes.Bytes)
+    /// Рукопожатие, которое начали мы, закончено.
+    Ready
+    Frame(std.bytes.Bytes)
+}
+
+fn wire(stage: Stage, wants: u64, random: [u8; 64]) -> Wire {
+    Wire {
+        stage, wants, asking: .None, door: .None, answering: .None, session: .None, random, inbox: std.bytes.Bytes.new(), at: 0,
+        outbox: std.bytes.Bytes.new(), received: 0,
+    }
+}
+
+/// Звоним мы: первое сообщение сразу ложится в `outbox`.
+pub fn Wire.call(move peer: Ntcp2Peer, router: LocalRouter, random: [u8; 64], now_s: u64) -> Wire fails { Ntcp2Error } {
+    let w = wire(.Created, CREATED_LEN, random)
+    let hs = Ntcp2Handshake.start(move peer, router, bytes_32(random, 0), random[32..32 + (random[63] % 32).to_u64()], now_s, mut w.outbox)?
+    w.asking = .Some(hs)
+    w
+}
+
+/// Звонят нам.
+pub fn Wire.answer(door: Ntcp2Door, random: [u8; 64]) -> Wire {
+    let w = wire(.Request, REQUEST_LEN, random)
+    w.door = .Some(door)
+    w
+}
+
+pub fn Wire.is_open(w: Wire) -> bool { w.session is .Some(_) }
+
+/// Дописывает кадр с блоками в `outbox`.
+pub fn Wire.send(mut w: Wire, blocks: [u8]) fails { Ntcp2Error } {
+    let .Some(s) = w.session else { fail .BadLength }
+    s.seal_frame(blocks, mut w.outbox)?
+    w.session = .Some(s)
+}
+
+/// Следующее событие из принятых байт; `.None` — байт пока мало. После ошибки соединением пользоваться нельзя.
+pub fn Wire.next(mut w: Wire, now_s: u64) -> Option<Heard> fails { Ntcp2Error } {
+    loop {
+        if w.inbox.len() - w.at < w.wants {
+            w.inbox.consume(w.at)
+            w.at = 0
+            return .None
+        }
+        let d = std.bytes.Bytes.new()
+        d.push_bytes(w.inbox.view_range(w.at, w.at + w.wants))
+        w.at += w.wants
+        match w.stage {
+            .Length => {
+                let .Some(s) = w.session else { fail .BadLength }
+                w.wants = s.frame_len(d)?
+                w.session = .Some(s)
+                w.stage = .Frame
+            }
+            .Frame => {
+                let .Some(s) = w.session else { fail .BadLength }
+                let blocks = s.open_frame(d)?
+                w.session = .Some(s)
+                w.received += 1
+                w.expect_length()
+                return .Some(.Frame(blocks))
+            }
+            .Request => {
+                let .Some(door) = w.door else { fail .BadLength }
+                let (a, padding) = Ntcp2Answer.start(door, d, now_s)?
+                w.answering = .Some(a)
+                w.wants = padding
+                w.stage = .RequestPadding
+                return .Some(.Greeting(std.bytes.load_u64_le(d, 0)))
+            }
+            .RequestPadding => {
+                let .Some(a) = w.answering else { fail .BadLength }
+                a.created(d, bytes_32(w.random, 0), w.random[32..32 + (w.random[63] % 32).to_u64()], now_s, mut w.outbox)?
+                w.answering = .Some(a)
+                w.wants = a.confirmed_len
+                w.stage = .Confirmed
+            }
+            .Confirmed => {
+                let .Some(a) = w.answering else { fail .BadLength }
+                let (session, theirs, blocks) = a.confirmed(d)?
+                w.answering = .None
+                w.session = .Some(session)
+                w.expect_length()
+                return .Some(.Caller(theirs, blocks))
+            }
+            .Created => {
+                let .Some(hs) = w.asking.take() else { fail .BadLength }
+                w.wants = hs.created(d, now_s)?
+                w.asking = .Some(hs)
+                w.stage = .CreatedPadding
+            }
+            .CreatedPadding => {
+                let .Some(hs) = w.asking.take() else { fail .BadLength }
+                let session = hs.confirm(d, mut w.outbox)?
+                w.session = .Some(session)
+                w.expect_length()
+                return .Some(.Ready)
+            }
+        }
+    }
+}
+
+fn Wire.expect_length(mut w: Wire) {
+    w.wants = 2
+    w.stage = .Length
+}

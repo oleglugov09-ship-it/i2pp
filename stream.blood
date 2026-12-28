@@ -1,0 +1,471 @@
+/// Потоки: надёжная передача байт поверх сообщений, которые теряются и приходят не по порядку.
+/// Формат: https://i2p.net/en/docs/specs/streaming/
+///
+/// Модуль не знает ни сети, ни часов: время ему передают, а пакеты для отправки он отдаёт из [[Stream.poll]].
+namespace i2pp
+
+@derive(Copy, Eq)
+pub enum Ended { Closed, Reset, TimedOut }
+
+/// Отправленный пакет, который ещё не подтвердили.
+struct Flying { seq: u32, packet: std.bytes.Bytes, sent_ms: u64, again: bool, lost: bool }
+
+pub struct Stream {
+    /// Наш номер потока: по нему узнаём пакеты собеседника.
+    pub our_id: u32
+    /// Его номер; ноль, пока он не ответил.
+    pub their_id: u32
+    /// Имя собеседника и ключ, которым он шифрует: пакеты под другим ключом поток не принимает.
+    pub peer: [u8; 32]
+    pub peer_key: [u8; 32]
+    pub port: u16
+    incoming: bool
+    max_payload: u64
+
+    unsent: std.bytes.Bytes
+    flying: Vec<Flying>
+    next_seq: u32
+    /// Сколько пакетов держим в полёте, и до скольких растём быстро.
+    window: u64
+    threshold: u64
+    credit: u64
+    /// Потери пакетов младше этого номера относятся к уже учтённому затору.
+    recover: u32
+    /// Время туда и обратно и его разброс; ноль — ещё не измерено.
+    rtt_ms: u64
+    spread_ms: u64
+    wait_ms: u64
+    /// Тайм-ауты подряд, без единого подтверждения.
+    pub timeouts: u64
+
+    expected: u32
+    early: Vec<(u32, u16, std.bytes.Bytes)>
+    /// Принятое по порядку, ещё не отданное приложению.
+    pub ready: std.bytes.Bytes
+    choked: bool
+    ack_ms: Option<u64>
+    pub remote_closed: bool
+    /// Приложению больше нечего сказать.
+    closing: bool
+    close_sent: bool
+    ends_ms: Option<u64>
+    pub ended: Option<Ended>
+}
+
+/// Разобранный заголовок пакета.
+pub struct Packet {
+    pub send_id: u32
+    pub receive_id: u32
+    seq: u32
+    ack: u32
+    nacks: Vec<u32>
+    pub flags: u16
+    options: u64
+    payload: u64
+}
+
+pub const FLAG_SYN: u16 = 0x01
+priv const FLAG_CLOSE: u16 = 0x02
+priv const FLAG_RESET: u16 = 0x04
+priv const FLAG_SIGNED: u16 = 0x08
+priv const FLAG_FROM: u16 = 0x20
+priv const FLAG_DELAY: u16 = 0x40
+priv const FLAG_MAX_SIZE: u16 = 0x80
+priv const FLAG_ECHO: u16 = 0x200
+priv const FLAG_NO_ACK: u16 = 0x400
+priv const FLAG_OFFLINE: u16 = 0x800
+
+/// С ним пакет вместе со всеми обёртками занимает ровно два сообщения туннеля.
+pub const MAX_PAYLOAD: u64 = 1812
+/// В первом пакете едет ещё и наша Destination с подписью.
+priv const MAX_FIRST: u64 = 1200
+priv const FIRST_WAIT_MS: u64 = 4000
+priv const MIN_WAIT_MS: u64 = 200
+priv const MAX_WAIT_MS: u64 = 8000
+priv const MAX_TIMEOUTS: u64 = 10
+priv const MAX_WINDOW: u64 = 128
+/// Пакетов, пришедших раньше своей очереди, храним не больше; столько же помещается в список недостающих.
+priv const MAX_EARLY: u32 = 250
+/// Приложение не успевает читать: дальше не принимаем.
+priv const MAX_READY: u64 = 262_144
+/// Столько же готовы держать неотправленного.
+pub const MAX_UNSENT: u64 = 262_144
+priv const ACK_DELAY_MS: u64 = 20
+priv const LINGER_MS: u64 = 5000
+/// Такая задержка в пакете значит «остановись».
+priv const CHOKE: u16 = 60_000
+
+fn Stream.new(our_id: u32, their_id: u32, peer: [u8; 32], peer_key: [u8; 32], port: u16, incoming: bool) -> Stream {
+    Stream {
+        our_id, their_id, peer, peer_key, port, incoming, max_payload: MAX_PAYLOAD, unsent: std.bytes.Bytes.new(), flying: [], next_seq: 0,
+        window: 10, threshold: MAX_WINDOW, credit: 0, recover: 0, rtt_ms: 0, spread_ms: 0, wait_ms: FIRST_WAIT_MS, timeouts: 0,
+        expected: 0, early: [], ready: std.bytes.Bytes.new(), choked: false, ack_ms: .None, remote_closed: false, closing: false,
+        close_sent: false, ends_ms: .None, ended: .None,
+    }
+}
+
+/// Поток к получателю `peer`, который шифрует ключом `peer_key`.
+pub fn Stream.open(our_id: u32, peer: [u8; 32], peer_key: [u8; 32], port: u16) -> Stream { Stream.new(our_id, 0, peer, peer_key, port, false) }
+
+pub fn Stream.write(mut s: Stream, d: [u8]) { s.unsent.push_bytes(d) }
+
+/// Сколько ещё примет [[Stream.write]].
+pub fn Stream.room(s: Stream) -> u64 { if s.closing { 0 } else { MAX_UNSENT.saturating_sub(s.unsent.len()) } }
+
+/// Больше писать не будем. Собеседник узнает об этом после всего отправленного.
+pub fn Stream.finish(mut s: Stream) { s.closing = true }
+
+/// Приложение забрало `n` байт из `ready`.
+pub fn Stream.took(mut s: Stream, n: u64) requires n <= s.ready.len() {
+    s.ready.consume(n)
+    if s.choked && s.ready.len() < MAX_READY / 2 {
+        s.choked = false
+        s.ack_ms = .Some(0)
+    }
+}
+
+pub fn parse_packet(d: [u8]) -> Packet fails { Malformed } {
+    let r = Reader { at: 0, end: d.len }
+    r.take(16)?
+    let nacks: Vec<u32> = []
+    for _ in 0..r.byte(d)?.to_u64() { nacks.push(std.bytes.load_u32_be(d, r.take(4)?)) }
+    r.byte(d)?
+    let flags = r.u16(d)?
+    let size = r.u16(d)?.to_u64()
+    let options = r.take(size)?
+    Packet {
+        send_id: std.bytes.load_u32_be(d, 0), receive_id: std.bytes.load_u32_be(d, 4), seq: std.bytes.load_u32_be(d, 8),
+        ack: std.bytes.load_u32_be(d, 12), nacks, flags, options, payload: r.at,
+    }
+}
+
+/// Имя отправителя, если пакет его называет и подпись верна.
+fn Packet.sender(p: Packet, d: [u8]) -> Option<[u8; 32]> fails { Malformed } {
+    if p.flags & FLAG_FROM == 0 || p.flags & FLAG_SIGNED == 0 || p.flags & FLAG_OFFLINE != 0 { return .None }
+    let r = Reader { at: p.options, end: p.payload }
+    if p.flags & FLAG_DELAY != 0 { r.take(2)? }
+    let from = r.at
+    let (key, kind) = r.identity(d)?
+    let hash = std.crypto.sha256(d[from..r.at])
+    if kind != SIG_ED25519 && kind != SIG_REDDSA { return .None }
+    if p.flags & FLAG_MAX_SIZE != 0 { r.take(2)? }
+    let at = r.take(64)?
+    // Подпись считалась, пока на её месте были нули.
+    let signed = std.bytes.Bytes.new()
+    signed.push_bytes(d[0..at])
+    signed.resize(at + 64, 0)
+    signed.push_bytes(d[at + 64..d.len])
+    if std.crypto.ed25519_verify_bytes(key, signed, d[at..at + 64]) is .Invalid { return .None }
+    .Some(hash)
+}
+
+/// Поток по первому пакету от собеседника: `our_hash` — наше имя, `peer_key` — чьим ключом пакет был зашифрован.
+/// `.None` — пакет не первый, не подписан или предназначен не нам.
+pub fn Stream.accept(p: Packet, d: [u8], our_id: u32, our_hash: [u8; 32], peer_key: [u8; 32], port: u16) -> Option<Stream> fails { Malformed } {
+    if p.flags & FLAG_SYN == 0 || p.flags & (FLAG_CLOSE | FLAG_RESET) != 0 || p.seq != 0 || p.send_id != 0 || p.receive_id == 0 { return .None }
+    let .Some(peer) = p.sender(d)? else { return .None }
+    // Восемь «недостающих» номеров первого пакета — имя получателя: чужой пакет нам не перешлют.
+    if p.nacks.len() == 8 { for i in 0..8 { if p.nacks[i] != std.bytes.load_u32_be(our_hash, i * 4) { return .None } } }
+    .Some(Stream.new(our_id, p.receive_id, peer, peer_key, port, true))
+}
+
+/// Пакет `d` этого потока, пришедший под ключом [[Stream.peer_key]].
+pub fn Stream.receive(mut s: Stream, p: Packet, d: [u8], now_ms: u64) fails { Malformed } {
+    if s.ended is .Some(_) || p.flags & FLAG_ECHO != 0 { return }
+    if s.their_id == 0 {
+        // Ответ на наш первый пакет обязан назвать того, кого мы звали.
+        if p.flags & FLAG_SYN == 0 || p.receive_id == 0 || p.sender(d)? != .Some(s.peer) { return }
+        s.their_id = p.receive_id
+    }
+    if p.receive_id != s.their_id { return }
+    if p.flags & FLAG_MAX_SIZE != 0 && p.flags & FLAG_SYN != 0 {
+        let r = Reader { at: p.options, end: p.payload }
+        if p.flags & FLAG_DELAY != 0 { r.take(2)? }
+        if p.flags & FLAG_FROM != 0 { r.identity(d)? }
+        s.max_payload = std.num.clamp(r.u16(d)?.to_u64(), 512, MAX_PAYLOAD)
+    }
+    if p.flags & FLAG_NO_ACK == 0 { s.acknowledged(p, now_ms) }
+    if p.flags & FLAG_DELAY != 0 {
+        let r = Reader { at: p.options, end: p.payload }
+        let delay = r.u16(d)?
+        if delay >= CHOKE { s.window = 1 }
+        if delay == 0 { s.ack_ms = .Some(now_ms) }
+    }
+    // Одно подтверждение, без данных. Номер ноль настоящего пакета бывает только с SYN.
+    if p.seq == 0 && p.flags & (FLAG_SYN | FLAG_CLOSE | FLAG_RESET) == 0 { return }
+    if p.flags & FLAG_RESET != 0 {
+        s.ended = .Some(.Reset)
+        return
+    }
+    if p.seq < s.expected {
+        // Наше подтверждение потерялось.
+        s.ack_ms = .Some(now_ms)
+        return
+    }
+    if s.ready.len() > MAX_READY {
+        s.choked = true
+        s.ack_ms = .Some(now_ms)
+        return
+    }
+    if p.seq > s.expected {
+        s.ack_ms = .Some(now_ms)
+        if p.seq - s.expected > MAX_EARLY { return }
+        for i in 0..s.early.len() { if s.early[i].0 == p.seq { return } }
+        let data = std.bytes.Bytes.new()
+        data.push_bytes(d[p.payload..d.len])
+        let place = s.early.len()
+        while place > 0 && s.early[place - 1].0 > p.seq { place -= 1 }
+        let _: Option<()> = try s.early.insert(place, (p.seq, p.flags, move data))
+        return
+    }
+    s.take_next(p.flags, d[p.payload..d.len], now_ms)
+    let n: u64 = 0
+    while n < s.early.len() && s.early[n].0 == s.expected {
+        let (_, flags, data) = s.early[n].clone()
+        s.take_next(flags, data, now_ms)
+        n += 1
+    }
+    if n > 0 { s.early = tail(s.early, n) }
+    let due = now_ms + std.num.min(s.rtt_ms / 10, ACK_DELAY_MS)
+    s.ack_ms = .Some(match s.ack_ms { .Some(t) => std.num.min(t, due), .None => due })
+}
+
+fn tail(list: [(u32, u16, std.bytes.Bytes)], from: u64) -> Vec<(u32, u16, std.bytes.Bytes)> {
+    let out: Vec<(u32, u16, std.bytes.Bytes)> = []
+    for i in from..list.len { out.push(list[i].clone()) }
+    out
+}
+
+fn Stream.take_next(mut s: Stream, flags: u16, d: [u8], now_ms: u64) {
+    s.expected += 1
+    if s.remote_closed { return }
+    s.ready.push_bytes(d)
+    if flags & FLAG_CLOSE != 0 {
+        s.remote_closed = true
+        s.closing = true
+        // i2pd после этого уже ничего не принимает: досылать нечего.
+        s.unsent.clear()
+        s.flying = []
+        s.ends_ms = .Some(now_ms + LINGER_MS)
+    }
+}
+
+fn Stream.acknowledged(mut s: Stream, p: Packet, now_ms: u64) {
+    if p.ack >= s.next_seq { return }
+    let count: u64 = 0
+    let sample: Option<u64> = .None
+    let hole: Option<u32> = .None
+    let left: Vec<Flying> = []
+    for f in s.flying {
+        if f.seq > p.ack {
+            left.push(f.clone())
+            continue
+        }
+        if p.nacks.contains(f.seq) {
+            // Второй раз за один оборот не досылаем: первый ещё в пути.
+            let lost = f.lost || now_ms >= f.sent_ms + s.rtt_ms + 5
+            if lost && !f.lost && hole is .None { hole = .Some(f.seq) }
+            left.push(Flying { lost, ..f.clone() })
+            continue
+        }
+        count += 1
+        if !f.again { sample = .Some(now_ms.saturating_sub(f.sent_ms)) }
+    }
+    s.flying = left
+    if sample is .Some(rtt) {
+        if s.rtt_ms == 0 && s.spread_ms == 0 {
+            s.rtt_ms = rtt
+            s.spread_ms = rtt / 2 + 1
+        } else {
+            let off = if rtt > s.rtt_ms { rtt - s.rtt_ms } else { s.rtt_ms - rtt }
+            s.spread_ms = (3 * s.spread_ms + off) / 4
+            s.rtt_ms = (7 * s.rtt_ms + rtt) / 8
+        }
+    }
+    if count > 0 {
+        s.timeouts = 0
+        s.wait_ms = if s.rtt_ms == 0 && s.spread_ms == 0 { FIRST_WAIT_MS } else { std.num.clamp(s.rtt_ms + 4 * s.spread_ms + ACK_DELAY_MS, MIN_WAIT_MS, MAX_WAIT_MS) }
+        if s.window < s.threshold { s.window += count } else {
+            s.credit += count
+            if s.credit >= s.window {
+                s.credit = 0
+                s.window += 1
+            }
+        }
+        s.window = std.num.min(s.window, MAX_WINDOW)
+    }
+    if hole is .Some(seq) && seq >= s.recover { s.slow_down(2) }
+    if s.close_sent && s.flying.is_empty() && s.ends_ms is .None { s.ends_ms = .Some(now_ms + LINGER_MS) }
+}
+
+/// Затор: держим в полёте меньше. Один раз на все потери одного окна.
+fn Stream.slow_down(mut s: Stream, at_least: u64) {
+    s.threshold = std.num.max(s.window / 2, at_least)
+    s.window = s.threshold
+    s.credit = 0
+    s.recover = s.next_seq
+}
+
+/// Пакеты, которые пора отправить. Вызывать после каждого [[Stream.receive]] и [[Stream.write]] и каждые 10–20 мс.
+pub fn Stream.poll(mut s: Stream, us: Destination, now_ms: u64) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = []
+    if s.ended is .Some(_) { return out }
+    if s.ends_ms is .Some(t) && now_ms >= t { s.ended = .Some(.Closed) }
+
+    // Молчание: досылаем самый старый пакет и ждём вдвое дольше.
+    if !s.flying.is_empty() && now_ms >= s.flying[0].sent_ms + s.wait_ms {
+        s.timeouts += 1
+        if s.timeouts > MAX_TIMEOUTS {
+            s.ended = .Some(.TimedOut)
+            return out
+        }
+        s.slow_down(1)
+        s.window = std.num.min(s.window, 4)
+        s.wait_ms = std.num.min(s.wait_ms * 2, MAX_WAIT_MS)
+        s.flying[0].lost = true
+    }
+    for i in 0..s.flying.len() {
+        if out.len() >= s.window { break }
+        if !s.flying[i].lost { continue }
+        s.flying[i].lost = false
+        s.flying[i].again = true
+        s.flying[i].sent_ms = now_ms
+        out.push(s.flying[i].packet.clone())
+    }
+
+    let used: u64 = 0
+    loop {
+        let syn = s.next_seq == 0
+        let left = s.unsent.len() - used
+        // Пока собеседник не ответил, второй пакет ему не послать: мы не знаем номера.
+        if s.close_sent || (!syn && s.their_id == 0) || s.flying.len() >= s.window { break }
+        if !syn && left == 0 && !s.closing { break }
+        let size = std.num.min(left, if syn { MAX_FIRST } else { s.max_payload })
+        let close = s.closing && !syn && size == left
+        let packet = s.packet(us, if syn { FLAG_SYN } else if close { FLAG_CLOSE } else { 0 }, s.unsent.view_range(used, used + size))
+        used += size
+        s.flying.push(Flying { seq: s.next_seq, packet: packet.clone(), sent_ms: now_ms, again: false, lost: false })
+        s.next_seq += 1
+        if close { s.close_sent = true }
+        out.push(move packet)
+        s.ack_ms = .None
+    }
+    s.unsent.consume(used)
+    // На наше прощание после чужого никто не ответит.
+    if s.remote_closed && s.close_sent { s.flying = [] }
+
+    if s.ack_ms is .Some(t) && now_ms >= t && s.their_id != 0 && s.expected > 0 {
+        s.ack_ms = .None
+        out.push(s.ack_packet())
+    }
+    out
+}
+
+/// Обрыв: собеседнику уходит RESET, если он уже ответил.
+pub fn Stream.abort(mut s: Stream, us: Destination) -> Option<std.bytes.Bytes> {
+    if s.ended is .Some(_) { return .None }
+    s.ended = .Some(.Reset)
+    if s.their_id == 0 { return .None }
+    .Some(s.packet(us, FLAG_RESET, b""))
+}
+
+fn Stream.packet(s: Stream, us: Destination, kind: u16, payload: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(payload.len + 600)
+    b.push_u32_be(s.their_id)
+    b.push_u32_be(s.our_id)
+    b.push_u32_be(s.next_seq)
+    b.push_u32_be(if s.expected == 0 { 0 } else { s.expected - 1 })
+    let syn = kind & FLAG_SYN != 0
+    if syn && !s.incoming {
+        b.push_byte(8)
+        b.push_bytes(s.peer)
+    } else { b.push_byte(0) }
+    b.push_byte((s.wait_ms / 1000).to_u8())
+    let flags = kind | (if kind != 0 { FLAG_SIGNED } else { 0 }) | (if syn { FLAG_FROM | FLAG_MAX_SIZE } else { 0 })
+    b.push_u16_be(if s.expected == 0 { flags | FLAG_NO_ACK } else { flags })
+    if kind == 0 {
+        b.push_u16_be(0)
+        b.push_bytes(payload)
+        return b
+    }
+    b.push_u16_be((if syn { us.identity.len() + 2 } else { 0 } + 64).to_u16())
+    if syn {
+        b.push_bytes(us.identity)
+        b.push_u16_be(MAX_PAYLOAD.to_u16())
+    }
+    let at = b.len()
+    b.resize(at + 64, 0)
+    b.push_bytes(payload)
+    let signature = us.sign(b)
+    for i in 0..64 { b.set(at + i, signature[i]) }
+    b
+}
+
+fn Stream.ack_packet(s: Stream) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(s.their_id)
+    b.push_u32_be(s.our_id)
+    b.push_u32_be(0)
+    if s.early.is_empty() {
+        b.push_u32_be(s.expected - 1)
+        b.push_byte(0)
+    } else {
+        // Подтверждаем до самого позднего из пришедших и перечисляем дыры. Номеров в пакет влезает 255.
+        let missing: Vec<u32> = []
+        let through = s.expected
+        let next = s.expected
+        for i in 0..s.early.len() {
+            let seq = s.early[i].0
+            if missing.len() + (seq - next).to_u64() > 255 { break }
+            for n in next..seq { missing.push(n) }
+            through = seq
+            next = seq + 1
+        }
+        b.push_u32_be(through)
+        b.push_byte(missing.len().to_u8())
+        for n in missing { b.push_u32_be(n) }
+    }
+    b.push_byte(0)
+    b.push_u16_be(if s.choked { FLAG_DELAY } else { 0 })
+    b.push_u16_be(if s.choked { 2 } else { 0 })
+    if s.choked { b.push_u16_be(CHOKE) }
+    b
+}
+
+pub const PROTOCOL_STREAMING: u8 = 6
+/// Больше в сообщение Data не распаковываем.
+priv const MAX_DATA: u64 = 32_768
+
+/// Обёртка gzip без сжатия: в её заголовке сеть I2P хранит порты и номер протокола.
+fn stored_gzip(d: [u8], from_port: u16, to_port: u16, protocol: u8) -> std.bytes.Bytes requires d.len <= 65_535 {
+    let b = std.bytes.Bytes.with_capacity(d.len + 23)
+    b.push_bytes(b"\x1f\x8b\x08\x00")
+    b.push_u16_be(from_port)
+    b.push_u16_be(to_port)
+    b.push_byte(2)
+    b.push_byte(protocol)
+    b.push_byte(1)
+    b.push_u16_le(d.len.to_u16())
+    b.push_u16_le(65_535 - d.len.to_u16())
+    b.push_bytes(d)
+    b.push_u32_le(std.hash.crc32(d))
+    b.push_u32_le(d.len.to_u32())
+    b
+}
+
+/// Тело сообщения Data с пакетом потока.
+pub fn stream_data(packet: [u8], to_port: u16) -> std.bytes.Bytes requires packet.len <= 60_000 {
+    let zipped = stored_gzip(packet, 0, to_port, PROTOCOL_STREAMING)
+    let b = std.bytes.Bytes.with_capacity(zipped.len() + 4)
+    b.push_u32_be(zipped.len().to_u32())
+    b.push_bytes(zipped)
+    b
+}
+
+/// Пакет потока из тела сообщения Data и порт, на который он пришёл; `.None`, если там другой протокол.
+pub fn open_stream_data(d: [u8]) -> Option<(u16, Vec<u8>)> fails { Malformed } {
+    if d.len < 4 + 18 || std.bytes.load_u32_be(d, 0).to_u64() + 4 != d.len { fail Malformed { at: 0 } }
+    if d[4 + 9] != PROTOCOL_STREAMING { return .None }
+    let packet = std.compress.gzip.decompress(d[4..d.len], MAX_DATA) catch { _ => fail Malformed { at: 4 } }
+    .Some((std.bytes.load_u16_be(d, 4 + 6), packet))
+}

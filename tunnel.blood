@@ -51,8 +51,8 @@ pub struct BuildRequest {
 }
 
 pub const SHORT_TUNNEL_BUILD: u8 = 25
-priv const OUTBOUND_BUILD_REPLY: u8 = 26
-priv const GARLIC: u8 = 11
+pub const OUTBOUND_BUILD_REPLY: u8 = 26
+pub const GARLIC: u8 = 11
 /// Вид блока «зубчик» внутри конверта.
 priv const BLOCK_CLOVE: u8 = 11
 priv const RECORD: u64 = 218
@@ -169,6 +169,17 @@ pub fn BuildRequest.answer(r: BuildRequest, d: [u8], b: Block) -> Option<BuildAn
     r.read_answer(d, SHORT_TUNNEL_BUILD, Reader { at: b.from, end: b.to })?
 }
 
+/// Просьба выполнена: остаётся сам туннель.
+pub fn BuildRequest.into_tunnel(move r: BuildRequest) -> Tunnel { r.tunnel }
+
+/// Ключ и метка конверта с ответом исходящей цепочки.
+pub fn BuildRequest.envelope_key(r: BuildRequest) -> Option<([u8; 32], u64)> {
+    match r.envelope {
+        .Some(e) => .Some((e.key, std.bytes.load_u64_le(e.tag, 0)))
+        .None => .None
+    }
+}
+
 /// Метка, по которой узнаём ответ исходящей цепочки.
 pub fn BuildRequest.tag(r: BuildRequest) -> Option<[u8; 8]> {
     match r.envelope {
@@ -210,11 +221,18 @@ fn BuildRequest.read_answer(r: BuildRequest, d: [u8], wanted: u8, start: Reader)
     let id = at.take(4)?
     at.take(4)?
     if kind != wanted || std.bytes.load_u32_be(d, id) != r.message_id { return .None }
-    let body = at.take(BODY)?
-    if at.at != at.end || d[body].to_u64() != RECORDS { fail Malformed { at: body } }
+    r.read_records(d[at.at..at.end])?
+}
+
+/// Номер, под которым придёт ответ.
+pub fn BuildRequest.answer_id(r: BuildRequest) -> u32 { r.message_id }
+
+/// Ответ цепочки в теле `d` сообщения с номером [[BuildRequest.answer_id]].
+pub fn BuildRequest.read_records(r: BuildRequest, d: [u8]) -> Option<BuildAnswer> fails { Malformed, Ntcp2Error } {
+    if d.len != BODY || d[0].to_u64() != RECORDS { fail Malformed { at: 0 } }
     for i in 0..r.expected.len() {
         let e = r.expected[i]
-        let from = body + 1 + e.slot * RECORD
+        let from = 1 + e.slot * RECORD
         let record = std.bytes.Bytes.new()
         record.push_bytes(d[from..from + RECORD])
         // Ответ узла прошёл через всех, кто стоит после него.

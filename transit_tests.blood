@@ -1,0 +1,169 @@
+namespace i2pp
+
+priv fn router_at(n: u8) -> LocalRouter {
+    let seed: [u8; 416] = [n; 416]
+    LocalRouter.at(seed, .Some(("127.0.0.1", 7000)), 1_800_000_000_000, 99)
+}
+
+test "a published router info reads back with its address" {
+    let r = router_at(4)
+    let info = parse_router_info(r.info)?
+    assert info.signature == Signature.Valid && info.hash == r.hash()
+    let (at, peer) = ntcp2_peer(info)?
+    assert at.text() == "127.0.0.1:7000" && peer.iv == r.iv && peer.static_key == std.crypto.x25519_public(r.static_key)
+}
+
+test "two wires agree whatever the slicing" {
+    provide { std.sys.Host } {
+        let alice = router_at(1)
+        let bob = router_at(2)
+        let (_, peer) = ntcp2_peer(parse_router_info(bob.info)?)?
+        let ra: [u8; 64] = [7; 64]
+        let rb: [u8; 64] = [8; 64]
+        for slice in [1u64, 7, 64, 5000] {
+            let a = Wire.call(peer.clone(), alice, ra, 1000)?
+            let b = Wire.answer(Ntcp2Door { hash: bob.hash(), static_key: bob.static_key, iv: bob.iv, net_id: 99 }, rb)
+            let named = false
+            let heard: u64 = 0
+            for round in 0..2000 {
+                let n = std.num.min(slice, a.outbox.len())
+                b.inbox.push_bytes(a.outbox.view_range(0, n))
+                a.outbox.consume(n)
+                match b.next(1000)? {
+                    .Some(.Caller(key, blocks)) => {
+                        assert key == std.crypto.x25519_public(alice.static_key)
+                        assert blocks.view_range(4, blocks.len()) == alice.info.view_of()
+                        named = true
+                        b.send(b"\x00\x00\x04time")?
+                    }
+                    .Some(.Frame(f)) => {
+                        assert f.view_of() == std.bytes.of_str("hello").view_of()
+                        heard += 1
+                    }
+                    _ => ()
+                }
+                let n = std.num.min(slice, b.outbox.len())
+                a.inbox.push_bytes(b.outbox.view_range(0, n))
+                b.outbox.consume(n)
+                match a.next(1000)? {
+                    .Some(.Ready) => a.send(b"hello")?
+                    .Some(.Frame(f)) => {
+                        assert f.len() == 7
+                        heard += 1
+                    }
+                    _ => ()
+                }
+                if heard == 2 { break }
+            }
+            assert named && heard == 2
+        }
+    }
+}
+
+/// Проводит просьбу по роутерам, у каждого из которых свой [[Transits]], и возвращает последнее сообщение.
+priv fn walk(routers: [LocalRouter], mut transits: Vec<Transits>, move first: Outgoing, now: u64) -> Outgoing fails { Malformed, Ntcp2Error } {
+    let random: [u8; 206] = [6; 206]
+    let m = first
+    let from: [u8; 32] = [0; 32]
+    loop {
+        let i: Option<u64> = .None
+        for n in 0..routers.len { if routers[n].hash() == m.to { i = .Some(n) } }
+        let .Some(n) = i else { return m }
+        if m.kind != SHORT_TUNNEL_BUILD { return m }
+        let .Some(next) = transits[n].build(m.body, from, routers[n].hash(), routers[n].secret, now, random)? else { return m }
+        from = routers[n].hash()
+        m = next
+    }
+}
+
+test "tunnels built through our own relays carry messages both ways" {
+    provide { std.sys.Host } {
+        let now = now_ms()
+        let routers = [router_at(1), router_at(2), router_at(3)]
+        let hops: Vec<Hop> = []
+        for r in routers { hops.push(Hop { hash: r.hash(), key: std.crypto.x25519_public(r.secret) }) }
+        let transits: Vec<Transits> = []
+        for _ in 0..3 { transits.push(Transits.new(8, 1_000_000, now)) }
+        let us: [u8; 32] = [99; 32]
+        let gate: [u8; 32] = [55; 32]
+        let body = std.bytes.Bytes.new()
+        for i in 0..5000 { body.push_byte((i % 251).to_u8()) }
+
+        let (into, ask) = ask_tunnel(hops, .ToUs(us))?
+        let m = walk(routers, mut transits, Outgoing { to: hops[0].hash, kind: SHORT_TUNNEL_BUILD, id: 1, body: move ask }, now)?
+        assert m.to == us && m.id == into.answer_id()
+        assert into.read_records(m.body)? is .Some(.Accepted)
+        let queue = transits[0].enter(gateway_body(into.tunnel.first_id, full_message(I2NP_DATA, 77, now, body)), now)?
+        let a = Assembler { waiting: [] }
+        let got = false
+        let .Some(list) = queue else { fail std.Malformed { at: 1 } }
+        for m in list {
+            let .Some(second) = transits[1].data(m.body, now)? else { fail std.Malformed { at: 2 } }
+            let .Some(third) = transits[2].data(second[0].body, now)? else { fail std.Malformed { at: 3 } }
+            assert third[0].to == us
+            for t in into.tunnel.receive_body(mut a, third[0].body)? { got = t.id == 77 && t.body.view_of() == body.view_of() }
+        }
+        assert got
+
+        let (out, ask) = ask_tunnel(hops, .Outward(gate, 500))?
+        let m = walk(routers, mut transits, Outgoing { to: hops[0].hash, kind: SHORT_TUNNEL_BUILD, id: 1, body: move ask }, now)?
+        assert m.to == gate && m.kind == TUNNEL_GATEWAY && std.bytes.load_u32_be(m.body, 0) == 500
+        assert out.answer_in_envelope(parse_message(m.body.view_range(6, m.body.len()))?)? is .Some(.Accepted)
+        let whole: Vec<Outgoing> = []
+        for payload in fragments(.ToTunnel(gate, 9), 78, full_message(I2NP_DATA, 78, now, body)) {
+            let d = out.tunnel.seal(payload, std.sys.Random.bytes(SEAL_RANDOM)?)
+            for n in 0..2 {
+                let .Some(next) = transits[n].data(d, now)? else { fail std.Malformed { at: 4 } }
+                d = next[0].body.clone()
+            }
+            let .Some(last) = transits[2].data(d, now)? else { fail std.Malformed { at: 5 } }
+            for x in last { whole.push(Outgoing { to: x.to, kind: x.kind, id: x.id, body: x.body.clone() }) }
+        }
+        assert whole.len() == 1 && whole[0].to == gate && whole[0].kind == TUNNEL_GATEWAY
+        assert parse_message(whole[0].body.view_range(6, whole[0].body.len()))?.body.view_of() == body.view_of()
+
+        // Ни один байт просьбы нельзя испортить так, чтобы узел согласился на другое; повтор не создаёт второй туннель.
+        let (_, ask) = ask_tunnel(hops, .ToUs(us))?
+        let random: [u8; 206] = [6; 206]
+        assert transits[0].build(ask, us, routers[0].hash(), routers[0].secret, now, random)? is .Some(_)
+        assert transits[0].build(ask, us, routers[0].hash(), routers[0].secret, now, random)? is .None
+        let count = transits[0].count()
+        for i in 0..ask.len() {
+            let bad = ask.clone()
+            bad.set(i, ask.byte(i) ^ 1)
+            let _: Option<Option<Outgoing>> = try transits[0].build(bad, us, routers[0].hash(), routers[0].secret, now, random)
+        }
+        assert transits[0].count() == count
+        transits[0].tick(now + TRANSIT_LIFE_MS)
+        assert transits[0].count() == 0
+    }
+}
+
+test "limits on tunnels and bandwidth hold" {
+    provide { std.sys.Host } {
+        let now = now_ms()
+        let r = router_at(1)
+        let hop = Hop { hash: r.hash(), key: std.crypto.x25519_public(r.secret) }
+        let t = Transits.new(8, 3000, now)
+        let us: [u8; 32] = [99; 32]
+        let random: [u8; 206] = [6; 206]
+        let agreed: Vec<u32> = []
+        for i in 0..20 {
+            let from: [u8; 32] = [(i / 5).to_u8(); 32]
+            let (into, ask) = ask_tunnel([hop], .ToUs(us))?
+            let .Some(m) = t.build(ask, from, r.hash(), r.secret, now, random)? else { fail std.Malformed { at: i } }
+            match into.read_records(m.body)? {
+                .Some(.Accepted) => agreed.push(into.tunnel.first_id)
+                .Some(.Rejected(_, code)) => assert code == REFUSED
+                .None => fail std.Malformed { at: i }
+            }
+        }
+        // Восемь мест, но от одного соседа не больше двух.
+        assert agreed.len() == 8 && t.count() == 8
+        let small = gateway_body(agreed[0], full_message(I2NP_DATA, 1, now, b"x"))
+        let through: u64 = 0
+        for _ in 0..10 { if t.enter(small, now)? is .Some(list) { through += list.len() } }
+        assert through == 2
+        assert t.enter(small, now + 1000)? is .Some(list) && list.len() == 1
+    }
+}
