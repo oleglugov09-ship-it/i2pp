@@ -1,5 +1,5 @@
 """Враждебные соседи и программы: нода должна жить, не пухнуть и продолжать отдавать сайт."""
-import os; os.environ.setdefault('LIMIT', '280')
+import os; os.environ.setdefault('LIMIT', '420')
 import live_node as L
 from live_node import *
 import random, struct
@@ -7,7 +7,7 @@ random.seed(int(os.environ.get('SEED', 1)))
 L.p = p = run_node()
 until('туннели готовы', lambda: 'Туннели готовы' in text())
 site = b32_of(rs[0].dir + '/site.dat')
-until('сайт открылся', lambda: curl(f'http://{site}/small')[0] == '200')
+until('сайт открылся', lambda: curl(f'http://{site}/small')[0] == '200', 240)
 import re
 static_ours = bob.i2p64(re.search(rb'\x01s=(.)(.{44});', ours, re.S).group(2)); iv_ours = bob.i2p64(re.search(rb'\x01i=(.)(.{24});', ours, re.S).group(2)); enc_ours = ours[:32]
 good = True

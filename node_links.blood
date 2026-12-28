@@ -31,7 +31,7 @@ priv const MAX_GREETING: u64 = 32
 priv const MAX_PARKED: u64 = 256
 priv const MAX_WAITING_BLOCKS: u64 = 128
 /// Собеседник не успевает читать: новое ему выбрасываем, потоки дошлют.
-priv const MAX_OUTBOX: u64 = 4 * 1024 * 1024
+priv const MAX_OUTBOX: u64 = 1024 * 1024
 priv const HANDSHAKE_MS: u64 = 8000
 priv const IDLE_LINK_MS: u64 = 10 * 60_000
 priv const BLOCK_ROUTER_INFO: u8 = 2

@@ -60,6 +60,9 @@ pub struct Node {
     published: bool
     flows: Vec<Flow>
 
+    /// Больше всего байт за минуту ждало отправки соседям и лежало в потоках: по ним видно, на что ушла память.
+    most_queued: u64
+    most_held: u64
     said_ready: bool
     next_tick_ms: u64
     next_second_ms: u64
@@ -123,7 +126,7 @@ pub fn run_node(cfg: Config)
         us: router.hash(), garlic: Garlic.new(me), transits: Transits.new(cfg.transit, cfg.rate, now), poll: std.sys.Poll.open()?,
         seed, router: move router, netdb: move netdb, next_id: FIRST_ID, peers: [], loopback: [], parked: [], redial: [], greetings: [], building: [], live: [],
         next_build_ms: 0, probes: [], probe_round: 0, next_probe_ms: 0, wanted: [], explore: .None, me: move me, leases: [], stale_ms: .None,
-        publishing: .None, published: false, flows: [], said_ready: false, next_tick_ms: 0, next_second_ms: 0, next_minute_ms: 0,
+        publishing: .None, published: false, flows: [], most_queued: 0, most_held: 0, said_ready: false, next_tick_ms: 0, next_second_ms: 0, next_minute_ms: 0,
         next_publish_ms: now + 2000, next_explore_ms: now + 3000, cfg: cfg.clone(),
     }
     // Своя визитка нужна соседям, чтобы познакомиться с нами до первого соединения.
@@ -175,6 +178,12 @@ fn Node.tick(mut n: Node, now: u64)
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
     if now < n.next_tick_ms { return }
     n.next_tick_ms = now + 100
+    let queued: u64 = 0
+    for i in 0..n.peers.len() { queued += n.peers[i].wire.outbox.len() }
+    let held: u64 = 0
+    for i in 0..n.flows.len() { held += n.flows[i].inbox.len() + n.flows[i].outbox.len() + n.flows[i].stream.held() }
+    n.most_queued = std.num.max(n.most_queued, queued)
+    n.most_held = std.num.max(n.most_held, held)
     n.tick_tunnels(now)?
     n.tick_wanted(now)?
     n.tick_destination(now)?
@@ -195,7 +204,9 @@ fn Node.tick(mut n: Node, now: u64)
     if now < n.next_minute_ms { return }
     n.next_minute_ms = now + 60_000
     n.netdb.tick(now)
-    say("Состояние: туннелей ${n.count_live(true)}/${n.count_live(false)}, соседей ${n.peers.len()}, роутеров ${n.netdb.count()}, чужих туннелей ${n.transits.count()}, передано чужого ${n.transits.passed / 1024} КБ, потоков ${n.flows.len()}, сеансов ${n.garlic.sessions.len()}, меток ${n.garlic.waiting.len()}")
+    say("Состояние: туннелей ${n.count_live(true)}/${n.count_live(false)}, соседей ${n.peers.len()}, роутеров ${n.netdb.count()}, чужих туннелей ${n.transits.count()}, передано чужого ${n.transits.passed / 1024} КБ, потоков ${n.flows.len()}, сеансов ${n.garlic.sessions.len()}, меток ${n.garlic.waiting.len()}, ждало отправки ${n.most_queued / 1024} КБ, в потоках ${n.most_held / 1024} КБ")
+    n.most_queued = 0
+    n.most_held = 0
 }
 
 /// Сообщение I2NP от соседа `from` или от нас самих.

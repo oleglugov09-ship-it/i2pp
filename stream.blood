@@ -54,6 +54,14 @@ pub struct Stream {
     pub ended: Option<Ended>
 }
 
+/// Сколько байт поток держит в памяти.
+pub fn Stream.held(s: Stream) -> u64 {
+    let n = s.unsent.len() + s.ready.len()
+    for i in 0..s.flying.len() { n += s.flying[i].packet.len() }
+    for i in 0..s.early.len() { n += s.early[i].2.len() }
+    n
+}
+
 /// Разобранный заголовок пакета.
 pub struct Packet {
     pub send_id: u32

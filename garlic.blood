@@ -15,8 +15,9 @@ pub struct Opened { pub from: Option<[u8; 32]>, pub cloves: Vec<Clove> }
 enum Waiting {
     /// Одно сообщение, ключ которого мы сами выбрали: ответ на поиск или на просьбу о туннеле.
     Once(Ticket, u64)
-    /// Ответ NSR на наше NS: сеанс, что помним о NS, срок.
-    Reply(u64, Asked, u64)
+    /// Ответ NSR на наше NS: сеанс, номер этого NS в `asked`, срок. Сами ключи здесь держать дорого: меток десятки
+    /// тысяч, и каждая заняла бы место под них.
+    Reply(u64, u64, u64)
     /// Сообщение сеанса: сеанс и цепочка меток.
     Data(u64, u64, Ticket)
 }
@@ -62,6 +63,8 @@ pub struct Garlic {
     secret: [u8; 32]
     sessions: Vec<Session>
     waiting: Map<u64, Waiting>
+    /// Наши NS, на которые ещё ждём ответа: номер, срок, ключи.
+    asked: Vec<(u64, u64, Asked)>
     next_id: u64
     /// Начала недавних NS и время: повтор старого сообщения не должен сбить сеанс.
     seen: Vec<(u64, u64)>
@@ -92,7 +95,7 @@ priv const REPLY_TAGS: u64 = 8
 /// по 512 пакетов каждого потока.
 priv const MAX_AHEAD: u64 = 2048
 /// Меток на все сеансы вместе; дальше каждому достаётся минимум.
-priv const MAX_ALL_TAGS: u64 = 100_000
+priv const MAX_ALL_TAGS: u64 = 90_000
 priv const MIN_AHEAD: u64 = 64
 /// Столько отставших меток помним.
 priv const MAX_BEHIND: u64 = 768
@@ -111,7 +114,7 @@ priv const MAX_NS_AGE_S: u64 = 300
 
 pub fn Garlic.new(d: Destination) -> Garlic {
     Garlic {
-        secret: d.secret, sessions: [], waiting: Map.new(), next_id: 1, seen: [],
+        secret: d.secret, sessions: [], waiting: Map.new(), asked: [], next_id: 1, seen: [],
         lease_set: std.bytes.Bytes.new(), version: 0, hash: d.hash,
     }
 }
@@ -214,7 +217,10 @@ pub fn Garlic.open(mut g: Garlic, body: [u8], now_ms: u64) -> Option<Opened> nee
             let .Ok(cloves) = (try parse_cloves(plain)) else { return .None }
             .Some(Opened { from: .None, cloves })
         }
-        .Reply(id, asked, _) => {
+        .Reply(id, ns, _) => {
+            let found: Option<Asked> = .None
+            for a in g.asked { if a.0 == ns { found = .Some(a.2) } }
+            let .Some(asked) = found else { return .None }
             let .Ok(both) = (try asked.open(g.secret, d)) else { return .None }
             let (keys, plain) = move both
             g.waiting.remove(tag)
@@ -479,7 +485,10 @@ pub fn Garlic.seal(mut g: Garlic, peer: [u8; 32], message: Option<Clove>, now_ms
         put_padding(std.sys.Random.bytes(16)?, mut plain)
         let asked = ask_session(g.secret, peer, fresh_key()?, plain, mut out)?
         let tags = asked.tags
-        for _ in 0..REPLY_TAGS { g.waiting.insert(tags.step().tag, .Reply(g.sessions[i].id, asked, now_ms + REPLY_WAIT_MS)) }
+        let ns = g.next_id
+        g.next_id += 1
+        g.asked.push((ns, now_ms + REPLY_WAIT_MS, asked))
+        for _ in 0..REPLY_TAGS { g.waiting.insert(tags.step().tag, .Reply(g.sessions[i].id, ns, now_ms + REPLY_WAIT_MS)) }
     }
     let size = (out.len() - 4).to_u32()
     std.bytes.store_u32_be_slice(mut out.slice_mut(0, 4), 0, size)
@@ -581,6 +590,7 @@ pub fn Garlic.tick(mut g: Garlic, now_ms: u64) {
         known.insert(g.sessions[i].id)
         for r in g.sessions[i].receiving { alive.insert((g.sessions[i].id, r.tags.id), r.used.saturating_sub(MAX_BEHIND)) }
     }
+    g.asked.retain(|a| now_ms < a.1)
     g.waiting.retain { _, w => match w {
         .Once(_, until) => now_ms < until
         .Reply(id, _, until) => now_ms < until && known.contains(id)
