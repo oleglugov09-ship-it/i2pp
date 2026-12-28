@@ -28,7 +28,7 @@ NO_PROXY = '[httpproxy]\nenabled = false\n'
 
 class Router:
     def __init__(s, root, name, port, extra='', proxy=NO_PROXY, tunnels=''):
-        s.name, s.port, s.dir = name, port, f'{root}/{name}'; host = f'127.0.0.{2 + port % 10}'; os.mkdir(s.dir)
+        s.name, s.port, s.dir = name, port, f'{root}/{name}'; host = f'127.0.0.{2 + port % 100}'; os.mkdir(s.dir)
         open(s.dir + '/i2pd.conf', 'w').write(extra + CONF % (host, host, port) + proxy)
         open(s.dir + '/tunnels.conf', 'w').write(tunnels)
         # Первый запуск нужен только ради ключей и визитки.

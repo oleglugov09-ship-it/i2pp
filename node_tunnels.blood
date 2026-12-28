@@ -52,6 +52,14 @@ fn Node.usable(n: Node, inward: bool, now: u64) -> Vec<u64> {
     list
 }
 
+/// Исходящие, прошедшие последнюю проверку; если таких нет — любые.
+fn Node.exits(n: Node, now: u64) -> Vec<u64> {
+    let all = n.usable(false, now)
+    let healthy: Vec<u64> = []
+    for i in all { if n.live[i].missed == 0 { healthy.push(i) } }
+    if healthy.is_empty() { all } else { healthy }
+}
+
 /// Вход, на который можно просить прислать ответ.
 fn Node.entry(n: Node, pick: u64, now: u64) -> Option<Lease> {
     let list = n.usable(true, now)
@@ -230,7 +238,7 @@ fn Node.build(mut n: Node, inward: bool, now: u64) needs { std.sys.Net, std.sys.
     // Последнему узлу входящего туннеля передавать нам: звоним ему заранее.
     let near = neighbour(hops, inward)
     if !n.is_linked(near) && !n.connect_to(near, now)? { return }
-    let exits = n.usable(false, now)
+    let exits = n.exits(now)
     let ask_id = request.ask_id
     if inward && !exits.is_empty() {
         let out = exits[dice % exits.len()]
@@ -334,7 +342,7 @@ fn Node.ask_router(mut n: Node, to: [u8; 32], key: [u8; 32], flags: u8, now: u64
 fn Node.ask_lease(mut n: Node, to: Hop, key: [u8; 32], now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.os.Errno } {
     let random = std.sys.Random.bytes(96)?
     let dice = std.bytes.load_u64_le(random, 80) & 0xffff_ffff
-    let exits = n.usable(false, now)
+    let exits = n.exits(now)
     let .Some(back) = n.entry(dice, now) else { return }
     if exits.is_empty() { return }
     let body = std.bytes.Bytes.new()

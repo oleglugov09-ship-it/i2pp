@@ -118,7 +118,7 @@ fn Node.mail(mut n: Node, site: [u8; 32], message: Option<Clove>, route: u64, no
     if search && n.leases[l].expires_s < now / 1000 + RENEW_S { n.want(site, true, now) }
     let ways: Vec<Lease> = []
     for x in n.leases[l].leases { if x.ends_s > now / 1000 { ways.push(x) } }
-    let exits = n.usable(false, now)
+    let exits = n.exits(now)
     if ways.is_empty() || exits.is_empty() { return }
     let sealed: Option<std.bytes.Bytes> = try { .Some(n.garlic.seal(n.leases[l].key, message, now)?) } catch {
         std.os.Errno { code } => fail std.os.Errno { code }
@@ -131,7 +131,7 @@ fn Node.mail(mut n: Node, site: [u8; 32], message: Option<Clove>, route: u64, no
 
 fn Node.tick_destination(mut n: Node, now: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.os.Errno } {
-    for key in n.garlic.owed() {
+    for key in n.garlic.owed(now) {
         let site: Option<[u8; 32]> = .None
         for l in n.leases { if l.key == key { site = .Some(l.hash) } }
         if site is .Some(hash) { n.mail(hash, .None, n.probe_round, now)? }
@@ -156,7 +156,7 @@ fn Node.publish_lease(mut n: Node, tried: u64, now: u64) needs { std.sys.Net, st
     let random = std.sys.Random.bytes(48)?
     let dice = std.bytes.load_u64_le(random, 32) & 0xffff_ffff
     let token = std.bytes.load_u32_be(random, 40) | 1
-    let exits = n.usable(false, now)
+    let exits = n.exits(now)
     let told: Vec<[u8; 32]> = []
     let to = n.netdb.closest(n.me.hash, told, now)
     for _ in 0..tried {

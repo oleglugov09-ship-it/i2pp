@@ -16,7 +16,7 @@ enum Waiting {
     /// Одно сообщение, ключ которого мы сами выбрали: ответ на поиск или на просьбу о туннеле.
     Once(Ticket, u64)
     /// Ответ NSR на наше NS: сеанс, что помним о NS, срок.
-    Reply(u64, Asked, u64, u64)
+    Reply(u64, Asked, u64)
     /// Сообщение сеанса: сеанс и цепочка меток.
     Data(u64, u64, Ticket)
 }
@@ -56,11 +56,6 @@ struct Session {
     received_ms: u64
     /// С какого времени собеседник молчит в ответ на наши сообщения.
     silent_ms: Option<u64>
-    /// Собеседник молчит слишком долго: зовём его заново, но прежние ключи держим. i2pd не меняет сеанс чаще раза в две минуты
-    /// и продолжает говорить на старых.
-    restarting: bool
-    /// Сколько раз собеседник ответил на наши приглашения. Ответ на приглашение из прошлого круга ключей уже не меняет.
-    round: u64
 }
 
 pub struct Garlic {
@@ -89,6 +84,7 @@ priv const KEY_WANTED: u8 = 4
 
 /// Сеансов с разными собеседниками; лишний вытесняет давно молчащего.
 priv const MAX_SESSIONS: u64 = 256
+priv const MAX_WITH_ONE: u64 = 3
 priv const MAX_SEEN: u64 = 1024
 /// Столько ответов NSR ждём на каждое NS.
 priv const REPLY_TAGS: u64 = 8
@@ -107,7 +103,9 @@ priv const OLD_TAGS_MS: u64 = 180_000
 /// Собеседник молчит дольше — видимо, забыл сеанс; начинаем новый.
 priv const SILENCE_MS: u64 = 20_000
 priv const IDLE_MS: u64 = 600_000
-priv const LEASE_SET_AGAIN_MS: u64 = 4_000
+priv const LEASE_SET_AGAIN_MS: u64 = 2_000
+/// Слышали его недавно — значит, разговор идёт.
+priv const TALKING_MS: u64 = 60_000
 /// Насколько старое NS ещё принимаем.
 priv const MAX_NS_AGE_S: u64 = 300
 
@@ -136,7 +134,39 @@ fn Garlic.find(g: Garlic, id: u64) -> Option<u64> {
 
 /// Место сеанса с владельцем ключа `peer`; если его не было, начинает новый.
 fn Garlic.session(mut g: Garlic, peer: [u8; 32], now_ms: u64) -> u64 {
-    for i in 0..g.sessions.len() { if g.sessions[i].peer == peer { return i } }
+    if g.current(peer, now_ms) is .Some(i) { return i }
+    // Прежние приглашения остались без ответа: зовём ещё раз от имени того же сеанса.
+    for i in 0..g.sessions.len() {
+        if g.sessions[i].peer == peer && g.sessions[i].send is .None && g.sessions[i].invited is .None {
+            g.sessions[i].silent_ms = .None
+            return i
+        }
+    }
+    g.add_session(peer, now_ms)
+}
+
+/// Сеанс, по которому писать этому собеседнику: где слышали его последним. Молчащие слишком долго не в счёт,
+/// но и не забыты: i2pd две минуты держится за прежний сеанс, даже если мы уже позвали его в новый.
+fn Garlic.current(g: Garlic, peer: [u8; 32], now_ms: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..g.sessions.len() {
+        if g.sessions[i].peer != peer || (g.sessions[i].silent_ms is .Some(since) && now_ms > since + SILENCE_MS) { continue }
+        if best is .Some(b) && g.sessions[b].received_ms > g.sessions[i].received_ms { continue }
+        best = .Some(i)
+    }
+    best
+}
+
+fn Garlic.add_session(mut g: Garlic, peer: [u8; 32], now_ms: u64) -> u64 {
+    let same: u64 = 0
+    let first: Option<u64> = .None
+    for i in 0..g.sessions.len() {
+        if g.sessions[i].peer != peer { continue }
+        same += 1
+        if first is .Some(f) && g.sessions[f].received_ms <= g.sessions[i].received_ms { continue }
+        first = .Some(i)
+    }
+    if same >= MAX_WITH_ONE && first is .Some(f) { let _: Option<Session> = try g.sessions.remove(f) }
     if g.sessions.len() >= MAX_SESSIONS {
         // Первыми уходят те, с кем разговор ещё не сложился: незнакомцы не должны вытеснить настоящих собеседников.
         let oldest: u64 = 0
@@ -152,7 +182,7 @@ fn Garlic.session(mut g: Garlic, peer: [u8; 32], now_ms: u64) -> u64 {
     g.next_id += 1
     g.sessions.push(Session {
         id, peer, send: .None, receiving: [], invited: .None, reply_key: .None, reply_send: .None, next_send: .None,
-        next_receive: .None, acks: [], confirmed: 0, offered: .None, offered_ms: 0, received_ms: now_ms, silent_ms: .None, restarting: false, round: 0,
+        next_receive: .None, acks: [], confirmed: 0, offered: .None, offered_ms: 0, received_ms: now_ms, silent_ms: .None,
     })
     g.sessions.len() - 1
 }
@@ -184,14 +214,13 @@ pub fn Garlic.open(mut g: Garlic, body: [u8], now_ms: u64) -> Option<Opened> nee
             let .Ok(cloves) = (try parse_cloves(plain)) else { return .None }
             .Some(Opened { from: .None, cloves })
         }
-        .Reply(id, asked, round, _) => {
+        .Reply(id, asked, _) => {
             let .Ok(both) = (try asked.open(g.secret, d)) else { return .None }
             let (keys, plain) = move both
             g.waiting.remove(tag)
             let .Some(i) = g.find(id) else { return .None }
             // Ответов может быть несколько, ключи в них одни и те же; из двух наших NS побеждает то, на что ответили раньше.
-            if g.sessions[i].round == round {
-                g.sessions[i].round += 1
+            if g.sessions[i].send is .None {
                 g.sessions[i].send = .Some(keys.send)
                 g.start_receiving(i, keys.receive)
             }
@@ -224,7 +253,7 @@ pub fn Garlic.open(mut g: Garlic, body: [u8], now_ms: u64) -> Option<Opened> nee
     }
 }
 
-/// Первая цепочка меток после рукопожатия. Прежние больше не нужны: собеседник начал сеанс заново.
+/// Первая цепочка меток после рукопожатия. Прежние этого же сеанса больше не нужны.
 fn Garlic.start_receiving(mut g: Garlic, i: u64, tags: TagSet) {
     g.sessions[i].receiving = [Receiving { tags, used: 0, until_ms: .None }]
     g.sessions[i].next_send = .None
@@ -249,7 +278,8 @@ fn Garlic.open_new(mut g: Garlic, d: [u8], now_ms: u64) -> Option<Opened> needs 
         let .Ok(cloves) = (try parse_cloves(plain)) else { return .None }
         return .Some(Opened { from: .None, cloves })
     }
-    let i = g.session(v.peer, now_ms)
+    // Новый сеанс не отменяет прежнего: собеседник ещё может дописывать по нему.
+    let i = if g.current(v.peer, now_ms) is .Some(k) && g.sessions[k].send is .None { k } else { g.add_session(v.peer, now_ms) }
     g.sessions[i].invited = .Some(v)
     g.sessions[i].reply_key = .None
     g.sessions[i].reply_send = .None
@@ -293,7 +323,6 @@ fn Garlic.opened(mut g: Garlic, i: u64, plain: [u8], at: Option<(u64, u64)>, now
     let .Ok(cloves) = (try parse_cloves(plain)) else { return .None }
     let .Ok(blocks) = (try parse_blocks(plain)) else { return .None }
     g.sessions[i].received_ms = now_ms
-    g.sessions[i].restarting = false
     g.sessions[i].silent_ms = .None
     let from = g.sessions[i].peer
     for b in blocks {
@@ -403,15 +432,8 @@ fn fresh_key() -> HiddenKey needs { std.sys.Random } fails { std.os.Errno } {
 pub fn Garlic.seal(mut g: Garlic, peer: [u8; 32], message: Option<Clove>, now_ms: u64) -> std.bytes.Bytes
     needs { std.sys.Random } fails { std.os.Errno, Ntcp2Error } {
     let i = g.session(peer, now_ms)
-    if g.sessions[i].silent_ms is .Some(since) && now_ms > since + SILENCE_MS {
-        g.sessions[i].restarting = true
-        g.sessions[i].invited = .None
-        g.sessions[i].reply_key = .None
-        g.sessions[i].reply_send = .None
-        g.sessions[i].silent_ms = .None
-    }
     if g.sessions[i].silent_ms is .None { g.sessions[i].silent_ms = .Some(now_ms) }
-    let first = g.sessions[i].invited is .Some(_) || g.sessions[i].send is .None || g.sessions[i].restarting
+    let first = g.sessions[i].invited is .Some(_) || g.sessions[i].send is .None
 
     let plain = std.bytes.Bytes.new()
     if first {
@@ -457,7 +479,7 @@ pub fn Garlic.seal(mut g: Garlic, peer: [u8; 32], message: Option<Clove>, now_ms
         put_padding(std.sys.Random.bytes(16)?, mut plain)
         let asked = ask_session(g.secret, peer, fresh_key()?, plain, mut out)?
         let tags = asked.tags
-        for _ in 0..REPLY_TAGS { g.waiting.insert(tags.step().tag, .Reply(g.sessions[i].id, asked, g.sessions[i].round, now_ms + REPLY_WAIT_MS)) }
+        for _ in 0..REPLY_TAGS { g.waiting.insert(tags.step().tag, .Reply(g.sessions[i].id, asked, now_ms + REPLY_WAIT_MS)) }
     }
     let size = (out.len() - 4).to_u32()
     std.bytes.store_u32_be_slice(mut out.slice_mut(0, 4), 0, size)
@@ -510,12 +532,15 @@ fn put_next_key(flag: u8, id: u64, step: KeyStep, mut out: std.bytes.Bytes) {
     if step.fresh { out.push_bytes(std.crypto.x25519_public(step.secret)) }
 }
 
-/// Ключи тех, кому мы должны служебные блоки.
-pub fn Garlic.owed(g: Garlic) -> Vec<[u8; 32]> {
+/// Ключи тех, кому мы должны служебные блоки. Перемена в LeaseSet тоже долг: пока собеседник о ней не знает,
+/// он пишет в исчезнувший туннель.
+pub fn Garlic.owed(g: Garlic, now_ms: u64) -> Vec<[u8; 32]> {
     let list: Vec<[u8; 32]> = []
     for i in 0..g.sessions.len() {
         let answering = g.sessions[i].next_receive is .Some(k) && k.pending
-        if g.sessions[i].send is .Some(_) && (answering || !g.sessions[i].acks.is_empty()) { list.push(g.sessions[i].peer) }
+        let again = g.sessions[i].offered is .None || now_ms > g.sessions[i].offered_ms + LEASE_SET_AGAIN_MS
+        let stale = g.version > 0 && g.sessions[i].confirmed != g.version && again && now_ms < g.sessions[i].received_ms + TALKING_MS
+        if g.current(g.sessions[i].peer, now_ms) == .Some(i) && g.sessions[i].send is .Some(_) && (answering || stale || !g.sessions[i].acks.is_empty()) { list.push(g.sessions[i].peer) }
     }
     list
 }
@@ -558,7 +583,7 @@ pub fn Garlic.tick(mut g: Garlic, now_ms: u64) {
     }
     g.waiting.retain { _, w => match w {
         .Once(_, until) => now_ms < until
-        .Reply(id, _, _, until) => now_ms < until && known.contains(id)
+        .Reply(id, _, until) => now_ms < until && known.contains(id)
         .Data(id, set, t) => match alive.lookup((id, set)) { .Some(from) => t.index >= from, .None => false }
     } }
 }

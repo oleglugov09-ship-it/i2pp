@@ -85,9 +85,10 @@ test "a conversation survives loss, disorder, repeats and many key changes" {
         bob.open(alice.seal(to_bob, note("quiet"), now)?, now)?
         now += SILENCE_MS + 1
         alice.seal(to_bob, note("ignored"), now)?
-        assert alice.sessions[0].restarting
+        assert alice.sessions.len() == 2 && alice.current(to_bob, now) == .Some(1)
+        now += 1
         assert texts(alice.open(bob.seal(to_alice, note("still here"), now)?, now)?, mut stores)? == ["still here"]
-        assert !alice.sessions[0].restarting && alice.sessions[0].send is .Some(k) && k.id >= sent
+        assert alice.current(to_bob, now) == .Some(0) && alice.sessions[0].send is .Some(k) && k.id >= sent
         assert texts(bob.open(alice.seal(to_bob, note("me too"), now)?, now)?, mut stores)? == ["me too"]
         assert bob.sessions[0].invited is .None
 

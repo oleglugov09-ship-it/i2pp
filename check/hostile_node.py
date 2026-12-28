@@ -107,7 +107,7 @@ from bob import EP
 mine = base64.b32decode([l.split()[-1] for l in text().splitlines() if 'b32.i2p' in l][-1][:52].upper() + '====')
 def field(ri, name, n): return bob.i2p64(re.search(rb'\x01' + name + rb'=.(.{%d});' % n, ri, re.S).group(1))
 def dial(r, who):
-    s = socket.create_connection((f'127.0.0.{2 + r.port % 10}', r.port), 3); s.settimeout(3); a = bob.Alice(who[0], who[1], field(r.info, b's', 44), r.hash, field(r.info, b'i', 24))
+    s = socket.create_connection((f'127.0.0.{2 + r.port % 100}', r.port), 3); s.settimeout(3); a = bob.Alice(who[0], who[1], field(r.info, b's', 44), r.hash, field(r.info, b'i', 24))
     s.sendall(a.request()); a.pad2(exact(s, a.created(exact(s, 64)))); s.sendall(a.confirmed()); return s, a
 found = None
 for r in rs:

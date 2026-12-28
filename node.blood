@@ -114,6 +114,9 @@ pub fn run_node(cfg: Config)
     let now = now_ms()
     let seed = secret_file("${cfg.dir}/router.keys", LOCAL_ROUTER_SEED)?
     let me = Destination.new(secret_file("${cfg.dir}/destination.keys", DESTINATION_SEED)?)
+    // Имя и подпись постоянны, а ключ шифрования при каждом запуске новый: сеансы прежнего запуска забыты,
+    // и собеседник не должен принять нас за их продолжение. Заодно украденный файл не откроет старых писем.
+    me.secret = bytes_32(std.sys.Random.bytes(32)?, 0)
     let router = LocalRouter.at(seed, .Some((cfg.host.clone(), cfg.port)), now, cfg.net_id)
     let netdb = NetDb.load("${cfg.dir}/netDb", cfg.net_id, now)?
     let n = Node {
