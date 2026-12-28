@@ -92,8 +92,12 @@ priv const MAX_SESSIONS: u64 = 256
 priv const MAX_SEEN: u64 = 1024
 /// Столько ответов NSR ждём на каждое NS.
 priv const REPLY_TAGS: u64 = 8
-/// Столько меток готовим вперёд: больше собеседник подряд не потеряет.
-priv const MAX_AHEAD: u64 = 768
+/// Столько меток готовим вперёд. Потеряется подряд больше — сеанс придётся начинать заново, а у i2pd в пути бывает
+/// по 512 пакетов каждого потока.
+priv const MAX_AHEAD: u64 = 2048
+/// Меток на все сеансы вместе; дальше каждому достаётся минимум.
+priv const MAX_ALL_TAGS: u64 = 100_000
+priv const MIN_AHEAD: u64 = 64
 /// Столько отставших меток помним.
 priv const MAX_BEHIND: u64 = 768
 /// После стольких сообщений меняем ключ.
@@ -157,7 +161,9 @@ fn Garlic.session(mut g: Garlic, peer: [u8; 32], now_ms: u64) -> u64 {
 fn Garlic.prepare(mut g: Garlic, i: u64, n: u64) {
     let session = g.sessions[i].id
     let r = g.sessions[i].receiving[n]
-    let upto = std.num.min(r.used + std.num.min(64 + r.used, MAX_AHEAD), MAX_TAGS)
+    // Первая цепочка начинает с малого: незнакомцев много. На следующих разговор уже идёт полным ходом.
+    let ahead = if g.waiting.len() > MAX_ALL_TAGS { MIN_AHEAD } else if r.tags.id > 0 { MAX_AHEAD } else { std.num.min(MIN_AHEAD + r.used, MAX_AHEAD) }
+    let upto = std.num.min(r.used + ahead, MAX_TAGS)
     while r.tags.next < upto {
         let t = r.tags.step()
         g.waiting.insert(t.tag, .Data(session, r.tags.id, t))
@@ -200,6 +206,12 @@ pub fn Garlic.open(mut g: Garlic, body: [u8], now_ms: u64) -> Option<Opened> nee
             let .Some(n) = place else { return .None }
             g.sessions[i].receiving[n].used = std.num.max(g.sessions[i].receiving[n].used, ticket.index + 1)
             g.prepare(i, n)
+            // Собеседник уже на новой цепочке: согласие он получил. Повторять его нельзя: номера ключей у соседних поворотов
+            // совпадают, и i2pd примет старое согласие за ответ на следующую просьбу, о которой мы ещё не знаем.
+            if n + 1 == g.sessions[i].receiving.len() && g.sessions[i].next_receive is .Some(k) {
+                k.pending = false
+                g.sessions[i].next_receive = .Some(k)
+            }
             if g.sessions[i].reply_send is .Some(send) {
                 // Первое ES после нашего ответа: собеседник получил ключи.
                 g.sessions[i].send = .Some(send)

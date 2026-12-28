@@ -23,7 +23,7 @@ node = root + '/node'; os.makedirs(node + '/netDb')
 def b32_of(path): return base64.b32encode(hashlib.sha256(open(path, 'rb').read()[:391]).digest()).decode().lower().rstrip('=') + '.b32.i2p'
 
 def run_node(log='node.log', *extra):
-    return subprocess.Popen([I2PP, 'node', '--dir', node, '--listen', '127.0.0.1:31000', '--proxy', '127.0.0.1:4444', '--serve', '127.0.0.1:8080', *extra],
+    return subprocess.Popen([I2PP, 'node', '--dir', node, '--listen', '127.0.0.1:31000', '--proxy', '127.0.0.1:4444', '--serve', '127.0.0.1:8080', *extra, *os.environ.get('NODE', '').split()],
                             stdout=open(f'{root}/{log}', 'a'), stderr=subprocess.STDOUT)
 def info(path):
     d = open(path, 'rb').read(); return d, bob.H(d[:391])

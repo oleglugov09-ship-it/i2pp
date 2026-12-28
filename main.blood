@@ -186,6 +186,11 @@ fn node_config(args: [str]) -> Option<Config> {
                 if !count_fits(k) { return .None }
                 c.hops = k
             }
+            "--rate" => {
+                let .Some(k) = number else { return .None }
+                if k > 1_000_000 { return .None }
+                c.rate = k * 1024
+            }
             "--transit" => {
                 let .Some(k) = number else { return .None }
                 if k > 10_000 { return .None }
@@ -230,7 +235,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
         let .Some(command) = parse_command(args) else {
-            std.sys.Stdio.eprintln("Использование:\n  i2pp inspect ФАЙЛ\n  i2pp connect ФАЙЛ\n  i2pp lookup ФАЙЛ ХЕШ\n  i2pp search ФАЙЛ ХЕШ\n  i2pp tunnel [-m ТЕКСТ] ФАЙЛ...\n  i2pp circle [-m ТЕКСТ] ФАЙЛ... -- ФАЙЛ...\n  i2pp node --dir ПАПКА --listen 127.0.0.1:ПОРТ [--proxy 127.0.0.1:ПОРТ] [--serve 127.0.0.1:ПОРТ]\n            [--net НОМЕР] [--hops УЗЛОВ] [--transit ТУННЕЛЕЙ]")
+            std.sys.Stdio.eprintln("Использование:\n  i2pp inspect ФАЙЛ\n  i2pp connect ФАЙЛ\n  i2pp lookup ФАЙЛ ХЕШ\n  i2pp search ФАЙЛ ХЕШ\n  i2pp tunnel [-m ТЕКСТ] ФАЙЛ...\n  i2pp circle [-m ТЕКСТ] ФАЙЛ... -- ФАЙЛ...\n  i2pp node --dir ПАПКА --listen 127.0.0.1:ПОРТ [--proxy 127.0.0.1:ПОРТ] [--serve 127.0.0.1:ПОРТ]\n            [--net НОМЕР] [--hops УЗЛОВ] [--transit ТУННЕЛЕЙ] [--rate КБ_В_СЕКУНДУ]")
             return 2
         }
         if args[0] == "node" && node_config(args[1..args.len()]) is .Some(c) {
