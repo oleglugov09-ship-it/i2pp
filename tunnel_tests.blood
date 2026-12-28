@@ -1,0 +1,68 @@
+/// Эталон: просьба собрана отдельной реализацией на Python и пропущена через три эталонных узла, `check/bob.py`.
+namespace i2pp
+
+/// Записи, вернувшиеся после всех узлов: все согласны; отказал второй; отказали первый и второй.
+priv const ACCEPT: str = "2341250da607402a062161b7a3f6546cd7fb6c8ce5ee730a694176f6bc2c0fdabc9f3989d435e47c70c846a891c8bbfc5205e88d8c72fac87cb5bd38bdb78727c41d2ba730a12cc70b2ae619420584a8ebf8f2088d3938848c457bc2758134a93f3d79ee88aace0ecf8c59b28f400c592b4387e84781841a802f050ae44682ff78ef02fb40775e94bc2eaa0d7662d96ef2e68658b8d234d6116ee8a005fd76b03fd7d91be1d1fc0f65be3d152513c51fe1d25ecb340de61f17678363a92cb31eec5e63d7a781542778d5aa2b51ecbc36e79dda8e62c817c0d9261c4cdb5626776c07fb219f85ec9f485fc015191c77b20da0bfc463c46baa5ba3d412feee0f681ba4427bdc9dbc655a8dbd248517ccf7054878e46fec3c7dfb8f2999a16f945b98c526b4f9d75852f056ff83d868da98389d3b2437291474ca6cb8dcb5184df7649692b7ae6a74339d5a57fbb8b18faceb2233c83db3ee12f04c13c62c8c9ee1db5bd1899e1540988347450ef6d7d2c94158a09a8b44a67c9ee83bb1fc32ff7c87f784cc6c7f857a1ce879246ec70b017f93b04197273ebd02feedbfe69cd73206908e2ba8f4cd14236e04e2cc3c53729ff5ef33258b0a63c634a1c4088964679ea663000a5af4d306f68bc4dec04f2615b677b4432a84ac68657902ceaa0a63ad9cb90d6c7fdfa694d459b8909f08fb35a63651aee3590b6211f12f8618174f4322ee1b037225cd8ed7901a1aa7cc2634322cc7298e21424f39e8fa531d6d7af28715bc4c68f0af7ead06d3b90e5f85afa44cde78fbdf190cc62d605a00b12ab2943ba59a8221dae99b7eee9b65e1a27102639cd0a2949b62b11cef06ccd85298e9efd22661ab119efc0c5c5fe1bd81ecad7d7dae76a3583850162caba2ee979005faaa095e6b1c1b4a23832f400542b962f1b7384ed1dea557a83f335c8ccff576a59e57a92ffadd5341b295fa42a1f090a30250e8f6a47bece09b09e0e4b493411c067b20a3dc95c3d78fca2656a49196854bdd1494b1d01c251bed83cb0488e542ca7cd5dce9dafb5cd7d938935380f87e96fbef2b517ee104b49659101744c2412a032fa3e14da5c89a9a90827aa9d28a022fd34377479efbc2d1753c8ec60612f7bf40ab6f5bc9333f205fcedaaeca9434dbf76d01a363bbd765d906df9c118a9c865f6dc544ecc2e6bcbef85a2699fafba141d302dbabe7b45af91422a785aaf7f9e11369"
+priv const REJECT: str = "2341250da607402a062161b7a3f6546cd7fb6c8ce5ee730a694176f6bc2c0fdabc9f3989d435e47c70c846a891c8bbfc5205e88d8c72fac87cb5bd38bdb78727c41d2ba730a12cc70b2ae619420584a8ebf8f2088d3938848c457bc2758134a93f3d79ee88aace0ecf8c59b28f400c592b4387e84781841a802f050ae44682ff78ef02fb40775e94bc2eaa0d7662d96ef2e68658b8d234d6116ee8a005fd76b03fd7d91be1d1fc0f65be3d152513c51fe1d25ecb340de61f17678363a92cb31eec5e63d7a781542778d5aa2b51ecbc36e79dda8e62c817c0d9261c4cdb5626776c07fb219f85ec9f485fc015191c77b20da0bfc463c46baa5ba3d412feee0f681ba4427bdc9dbc655a8dbd248517ccf7054878e46fec3c7dfb8f2999a16f945b98c526b4f9d75852f056ff83d868da98389d3b2437291474ca6cb8dcb5184df7649692b7ae6a74339d5a57fbb8b18faceb2233c83db3ee12f04c13c62c8c9ee1db5bd1899e1540988347450ef6d7d2c94158a09a8b44a67c9ee83bb1fc32ff7c87f784cc6c7f857a1ce879246ec70b017f93b04197273ebd02feedbfe69cd73206908e2ba8f4cd14236e04e2cc3c53729ff5ef33258b0a63c634a1c4088964679ea663000a5af4d306f68bc4dec04f2615b677b4432a84ac68657902ceaa0a63ad9cb90d6c7fdfa694d459b8909f08fb35a63651aee3590b6211f12f8618174f4322ee1b037225cd8ed7901a1aa7cc2634322cc7298e21424f39e8fa531d6d7af28715bc4c68f0af7ead06d3b90e5f85afa44cde78fbdf190cc62d605a00b12ab2943ba59a8221dae99b7eee9b65e1a27102639cd0a2949b62b11cef06ccd85298e9efd22661ab119efc0c5c5fe1bd81ecad7d7dae76a3583850162caba2ee979005faaa095e6b1c1b4a23832f400542b962f1b7384ed1dea557a83f335c8ccff576a59e57a92ffadd5341b295fa42a1f090a30250e8f6a47bece09b09e0e4b493411c067b20a3dc95c3d78fca2656a49196854bdd1494b1d01c251bed83cb0488e542ca7cd5dce9dafb5cd7d938935380f87e96fbef2b517ee104b49659101744c2412a032fa3e14da5c89a9a90827aa9d28a022fd34377479efbc2d1753c8ec60612f7bf40ab6f5bc9333f205fcedaaeca9434dbf76d01a363bbd765d906df9c118a9c865f6dc544ecc2e6bcbef85a2699fafba141d31c7e5034259a1bd2fa803aee4534cd6c3c"
+priv const REJECT_TWO: str = "2341250da607402a062161b7a3f6546cd7fb6c8ce5ee730a694176f6bc2c0fdabc9f3989d435e47c70c846a891c8bbfc5205e88d8c72fac87cb5bd38bdb78727c41d2ba730a12cc70b2ae619420584a8ebf8f2088d3938848c457bc2758134a93f3d79ee88aace0ecf8c59b28f400c592b4387e84781841a802f050ae44682ff78ef02fb40775e94bc2eaa0d7662d96ef2e68658b8d234d6116ee8a005fd76b03fd7d91be1d1fc0f65be3d152513c51fe1d25ecb340de61f17678363a92cb31eec5e63d7a781542778d23147c98710f5ddfe71407294865859031c4cdb5626776c07fb219f85ec9f485fc015191c77b20da0bfc463c46baa5ba3d412feee0f681ba4427bdc9dbc655a8dbd248517ccf7054878e46fec3c7dfb8f2999a16f945b98c526b4f9d75852f056ff83d868da98389d3b2437291474ca6cb8dcb5184df7649692b7ae6a74339d5a57fbb8b18faceb2233c83db3ee12f04c13c62c8c9ee1db5bd1899e1540988347450ef6d7d2c94158a09a8b44a67c9ee83bb1fc32ff7c87f784cc6c7f857a1ce879246ec70b017f93b04197273ebd02feedbfe69cd73206908e2ba8f4cd14236e04e2cc3c53729ff5ef33258b0a63c634a1c4088964679ea663000a5af4d306f68bc4dec04f2615b677b4432a84ac68657902ceaa0a63ad9cb90d6c7fdfa694d459b8909f08fb35a63651aee3590b6211f12f8618174f4322ee1b037225cd8ed7901a1aa7cc2634322cc7298e21424f39e8fa531d6d7af28715bc4c68f0af7ead06d3b90e5f85afa44cde78fbdf190cc62d605a00b12ab2943ba59a8221dae99b7eee9b65e1a27102639cd0a2949b62b11cef06ccd85298e9efd22661ab119efc0c5c5fe1bd81ecad7d7dae76a3583850162caba2ee979005faaa095e6b1c1b4a23832f400542b962f1b7384ed1dea557a83f335c8ccff576a59e57a92ffadd5341b295fa42a1f090a30250e8f6a47bece09b09e0e4b493411c067b20a3dc95c3d78fca2656a49196854bdd1494b1d01c251bed83cb0488e542ca7cd5dce9dafb5cd7d938935380f87e96fbef2b517ee104b49659101744c2412a032fa3e14da5c89a9a90827aa9d28a022fd34377479efbc2d1753c8ec60612f7bf40ab6f5bc9333f205fcedaaeca9434dbf76d01a363bbd765d906df9c118a9c865f6dc544ecc2e6bcbef85a2699fafba141d31c7e5034259a1bd2fa803aee4534cd6c3c"
+priv const ANSWER_ID: u32 = 2627971761
+/// Лишняя запись: её никто не читает.
+priv const SPARE: u64 = 1
+
+priv struct Sent { request: BuildRequest, message: std.bytes.Bytes }
+
+priv fn send() -> Sent fails { Ntcp2Error } {
+    let random = [((i * 7 + i / 251) % 251).to_u8() for i in 0..BUILD_RANDOM]
+    let hops = [
+        Hop { hash: [9; 32], key: std.crypto.x25519_public([3; 32]) },
+        Hop { hash: [10; 32], key: std.crypto.x25519_public([4; 32]) },
+        Hop { hash: [11; 32], key: std.crypto.x25519_public([5; 32]) },
+    ]
+    let message = std.bytes.Bytes.new()
+    let request = BuildRequest.new(hops, [2; 32], random, 1700000000000, mut message)?
+    Sent { request: move request, message: move message }
+}
+
+priv fn reply(records: [u8], id: u32) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    body.push_byte(4)
+    body.push_bytes(records)
+    let out = std.bytes.Bytes.new()
+    put_i2np(25, id, 0, body, mut out)
+    out
+}
+
+priv fn build_answer(frame: [u8]) -> Option<BuildAnswer> fails { Malformed, Ntcp2Error } { send()?.request.answer(frame, parse_blocks(frame)?[0])? }
+
+test "three-hop build request matches the reference byte for byte" {
+    let sent = send()?
+    assert sent.message.len() == 885
+    assert std.enc.hex_32(std.crypto.sha256(sent.message)) == "b51670c826e94a79ae297fde5aefff017c165b2f71cf898da9c74d4ea477e272"
+    assert sent.request.tunnel.gateway_id == 943670861
+}
+
+test "consent of all and refusal of one are told apart" {
+    assert build_answer(reply(std.enc.hex_decode_vec(ACCEPT)?, ANSWER_ID))? is .Some(.Accepted)
+    assert build_answer(reply(std.enc.hex_decode_vec(REJECT)?, ANSWER_ID))? is .Some(.Rejected(1, 30))
+    assert build_answer(reply(std.enc.hex_decode_vec(REJECT_TWO)?, ANSWER_ID))? is .Some(.Rejected(0, 7))
+    assert build_answer(reply(std.enc.hex_decode_vec(ACCEPT)?, ANSWER_ID ^ 1))? is .None
+}
+
+test "any changed byte of a hop's answer is refused" {
+    let good = std.enc.hex_decode_vec(ACCEPT)?
+    for i in 0..good.len() {
+        let bad = good.clone()
+        bad[i] = bad[i] ^ 30
+        let got: Option<Option<BuildAnswer>> = try build_answer(reply(bad, ANSWER_ID))
+        if i / 218 == SPARE { assert got is .Some(.Some(.Accepted)) } else { assert got is .None }
+    }
+}
+
+test "truncated answers never trap" {
+    let request = send()?.request
+    let good = reply(std.enc.hex_decode_vec(ACCEPT)?, ANSWER_ID)
+    for to in 3..good.len() {
+        let got: Option<Option<BuildAnswer>> = try request.answer(good, Block { kind: 3, from: 3, to })
+        assert got is .None
+    }
+}

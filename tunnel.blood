@@ -1,0 +1,151 @@
+/// Построение входящего туннеля: цепочка роутеров, последний шлёт данные нам.
+/// Формат: https://i2p.net/en/docs/specs/tunnel-creation-ecies/ (короткие записи)
+///
+/// Каждый узел читает только свою запись: в ней его номер туннеля и следующий узел. Кто стоит через одного от него
+/// и кто хозяин туннеля, в ней не сказано. Просьба идёт по самой цепочке и приходит к нам уже ответом.
+///
+/// Анонимности это ещё не даёт: просим мы шлюз напрямую и напрямую же соединяемся с последним узлом, так что оба видят
+/// наш адрес. В настоящей I2P просьбу отправляют через исходящий туннель.
+namespace i2pp
+
+/// Роутер, которого зовём в туннель.
+@derive(Copy)
+pub struct Hop { pub hash: [u8; 32], pub key: [u8; 32] }
+
+@derive(Copy)
+pub enum BuildAnswer {
+    Accepted
+    /// Какой по счёту узел отказал, с нуля, и его код. 30 — «нет свободной полосы», им же прикрывают другие причины.
+    Rejected(u64, u8)
+}
+
+/// Всё, что нужно, чтобы прочитать ответ одного узла.
+struct Expected {
+    /// Отпечаток записи: ответ привязан к нему.
+    h: [u8; 32]
+    reply_key: [u8; 32]
+    slot: u64
+}
+
+/// Отправленный запрос.
+pub struct BuildRequest {
+    expected: Vec<Expected>
+    message_id: u32
+    /// Туннель заработает, только если согласятся все.
+    pub tunnel: InboundTunnel
+}
+
+priv const SHORT_TUNNEL_BUILD: u8 = 25
+priv const RECORD: u64 = 218
+/// Записей всегда четыре: по их числу узел не должен узнать длину туннеля. Лишние — случайные байты.
+priv const RECORDS: u64 = 4
+pub const MAX_HOPS: u64 = RECORDS
+priv const PADDING: u64 = 96
+priv const BODY: u64 = 1 + RECORDS * RECORD
+/// На узел: эфемерный ключ, номер туннеля, номер сообщения, заполнение.
+priv const HOP_RANDOM: u64 = 32 + 4 + 4 + PADDING
+/// Записи, узлы, наш номер туннеля, номер ответа, перестановка.
+pub const BUILD_RANDOM: u64 = RECORDS * RECORD + RECORDS * HOP_RANDOM + 4 + 4 + RECORDS
+
+/// Дописывает в `out` блок для первого из `hops` с просьбой построить туннель к `our_hash`.
+/// `random` — свежие случайные байты, только на один раз.
+pub fn BuildRequest.new(hops: [Hop], our_hash: [u8; 32], random: [u8], now_ms: u64, mut out: std.bytes.Bytes) -> BuildRequest
+    fails { Ntcp2Error } requires hops.len >= 1 && hops.len <= MAX_HOPS && random.len == BUILD_RANDOM {
+    let ends = RECORDS * (RECORD + HOP_RANDOM)
+    // Нулевые номера запрещены.
+    let our_id = std.bytes.load_u32_be(random, ends) | 1
+    let answer_id = std.bytes.load_u32_be(random, ends + 4)
+    // Место записи не должно выдавать место узла в цепочке.
+    let slots: [u64; 4] = [0, 1, 2, 3]
+    for i in 0..RECORDS {
+        let j = i + random[ends + 8 + i].to_u64() % (RECORDS - i)
+        let t = slots[i]
+        slots[i] = slots[j]
+        slots[j] = t
+    }
+
+    let body = std.bytes.Bytes.new()
+    body.push_byte(RECORDS.to_u8())
+    body.push_bytes(random[0..RECORDS * RECORD])
+    let expected: Vec<Expected> = []
+    let layers: Vec<Layer> = []
+    for i in 0..hops.len {
+        let own = RECORDS * RECORD + i * HOP_RANDOM
+        let next = own + HOP_RANDOM
+        let last = i + 1 == hops.len
+        let plain = std.bytes.Bytes.new()
+        plain.push_u32_be(std.bytes.load_u32_be(random, own + 32) | 1)
+        plain.push_u32_be(if last { our_id } else { std.bytes.load_u32_be(random, next + 32) | 1 })
+        plain.push_bytes(if last { our_hash } else { hops[i + 1].hash })
+        // Бит 7: быть входным шлюзом и принимать сообщения от кого угодно.
+        plain.push_byte(if i == 0 { 0x80 } else { 0 })
+        plain.push_u16_be(0)
+        // Шифр слоя: AES.
+        plain.push_byte(0)
+        plain.push_u32_be((now_ms / 60_000).to_u32())
+        // Срок жизни в секундах: другой пока не поддерживается.
+        plain.push_u32_be(600)
+        plain.push_u32_be(if last { answer_id } else { std.bytes.load_u32_be(random, next + 36) })
+        // Пустой список настроек.
+        plain.push_u16_be(0)
+        plain.push_bytes(random[own + 40..own + HOP_RANDOM])
+
+        let ephemeral = bytes_32(random, own)
+        let public = std.crypto.x25519_public(ephemeral)
+        let noise = Noise.for_record(hops[i].key)
+        noise.mix_hash(public)
+        noise.mix_key(ephemeral, hops[i].key)?
+        let record = std.bytes.Bytes.new()
+        record.push_bytes(hops[i].hash[0..16])
+        record.push_bytes(public)
+        noise.seal(0, plain, mut record)?
+
+        let slot = slots[i]
+        // Узлы до этого наложат на запись свой поток. Накладываем его заранее, чтобы до узла она дошла чистой.
+        for e in expected { record = e.mask(slot, record)? }
+        for n in 0..RECORD { body.set(1 + slot * RECORD + n, record.byte(n)) }
+
+        let (ck, reply_key) = hkdf_2(noise.ck, b"", b"SMTunnelReplyKey")
+        let (iv_key, layer_key) = hkdf_2(ck, b"", b"SMTunnelLayerKey")
+        expected.push(Expected { h: noise.h, reply_key, slot })
+        layers.push(Layer { data: Aes256.new(layer_key), iv: Aes256.new(iv_key) })
+    }
+    put_i2np(SHORT_TUNNEL_BUILD, std.bytes.load_u32_be(random, RECORDS * RECORD + 36), now_ms / 1000 + 10, body, mut out)
+    let gateway_id = std.bytes.load_u32_be(random, RECORDS * RECORD + 32) | 1
+    BuildRequest { expected: move expected, message_id: answer_id, tunnel: InboundTunnel { gateway_id, our_id, layers: move layers } }
+}
+
+/// Поток ChaCha20, который узел накладывает на чужую запись в месте `slot`. Повторное наложение его снимает.
+fn Expected.mask(e: Expected, slot: u64, record: [u8]) -> std.bytes.Bytes fails { Ntcp2Error } {
+    let nonce: [u8; 12] = [0; 12]
+    nonce[4] = slot.to_u8()
+    let out = std.bytes.Bytes.new()
+    std.crypto.chacha20_xor(e.reply_key, 1, nonce, record, mut out) catch { _ => fail .BadLength }
+    out
+}
+
+/// Ответ всей цепочки в блоке `b` кадра `d`; `.None`, если блок о другом.
+/// Подделать согласие узла может только он сам: ключ ответа выводится из общего с ним секрета.
+pub fn BuildRequest.answer(r: BuildRequest, d: [u8], b: Block) -> Option<BuildAnswer> fails { Malformed, Ntcp2Error } {
+    if b.kind != BLOCK_I2NP { return .None }
+    let at = Reader { at: b.from, end: b.to }
+    let kind = at.byte(d)?
+    let id = at.take(4)?
+    at.take(4)?
+    if kind != SHORT_TUNNEL_BUILD || std.bytes.load_u32_be(d, id) != r.message_id { return .None }
+    let body = at.take(BODY)?
+    if at.at != at.end || d[body].to_u64() != RECORDS { fail Malformed { at: body } }
+    for i in 0..r.expected.len() {
+        let e = r.expected[i]
+        let from = body + 1 + e.slot * RECORD
+        let record = std.bytes.Bytes.new()
+        record.push_bytes(d[from..from + RECORD])
+        // Ответ узла прошёл через всех, кто стоит после него.
+        for n in i + 1..r.expected.len() { record = r.expected[n].mask(e.slot, record)? }
+        let plain = aead_open(e.reply_key, e.slot, e.h, record)?
+        // Последний байт записи — решение.
+        let code = plain.byte(plain.len() - 1)
+        if code != 0 { return .Some(.Rejected(i, code)) }
+    }
+    .Some(.Accepted)
+}

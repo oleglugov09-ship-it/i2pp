@@ -1,0 +1,119 @@
+/// Поиск визитки по цепочке: спрашиваем ближайшего к цели, он либо знает ответ, либо советует, к кому идти дальше.
+namespace i2pp
+
+/// Что вышло у одного роутера.
+pub enum Outcome {
+    Found(RouterInfo)
+    /// Не знает; столько новых адресов мы от него получили.
+    Advised(u64)
+    Failed(str)
+}
+
+pub struct Step { pub hash: [u8; 32], pub outcome: Outcome }
+
+/// Роутер, к которому можно пойти. Живёт от начала поиска, чтобы не ходить к одному дважды.
+struct Candidate { hash: [u8; 32], addr: std.sys.SocketAddr, peer: Ntcp2Peer, asked: bool }
+
+/// Столько роутеров спрашиваем за поиск: советы ничем не подтверждены и могут вести по кругу или в никуда.
+priv const MAX_ASKED: u64 = 8
+/// Столько советов берём от одного роутера.
+priv const MAX_ADVICE: u64 = 8
+
+/// Место хеша в NetDB на сегодня: SHA-256 от хеша и даты UTC вида 20261228.
+/// Дата нужна, чтобы никто не мог заранее и навсегда занять место рядом с чужим хешем.
+pub fn routing_key(hash: [u8; 32], now_ms: u64) -> [u8; 32] {
+    let days = (now_ms / 86_400_000).to_i64()
+    let date = std.time.format_rfc3339(std.time.Timestamp { ns: days * 86_400_000_000_000 })
+    let digits = date.replace("-", "")
+    sha256_2(hash, digits[0..8])
+}
+
+/// Ближе ли `a` к `key`, чем `b`. Расстояние — XOR, прочитанный как большое число.
+pub fn is_closer(a: [u8; 32], b: [u8; 32], key: [u8; 32]) -> bool {
+    for i in 0..32 {
+        let x = a[i] ^ key[i]
+        let y = b[i] ^ key[i]
+        if x != y { return x < y }
+    }
+    false
+}
+
+/// Номер ближайшего к `key` роутера из ещё не спрошенных.
+fn next_candidate(list: [Candidate], key: [u8; 32]) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..list.len {
+        if list[i].asked { continue }
+        if best is .Some(b) && !is_closer(list[i].hash, list[b].hash, key) { continue }
+        best = .Some(i)
+    }
+    best
+}
+
+fn is_known(list: [Candidate], hash: [u8; 32]) -> bool {
+    for c in list { if c.hash == hash { return true } }
+    false
+}
+
+/// Ищет визитку `target`, начиная с роутера `start`. Возвращает весь путь; удачный поиск кончается на [[Outcome.Found]].
+pub fn search(start: RouterInfo, target: [u8; 32]) -> Vec<Step>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { ConnectError } {
+    let (addr, peer) = ntcp2_peer(start)?
+    let list: Vec<Candidate> = [Candidate { hash: start.hash, addr, peer: move peer, asked: false }]
+    let key = routing_key(target, now_ms())
+    let steps: Vec<Step> = []
+    while steps.len() < MAX_ASKED {
+        let .Some(i) = next_candidate(list, key) else { break }
+        list[i].asked = true
+        let hash = list[i].hash
+        let at = list[i].addr
+        let to = list[i].peer.clone()
+        let outcome = visit(at, move to, target, mut list) catch {
+            Malformed { .. } => .Failed("прислал неразборчивый ответ")
+            std.sys.IoError { kind, path } => .Failed("${std.sys.IoError { kind, path }}")
+            std.os.Errno { .. } => .Failed("система не дала случайных байт")
+            ConnectError.Unsigned => .Failed(explain(.Unsigned))
+            ConnectError.NoAddress => .Failed(explain(.NoAddress))
+            ConnectError.NotLoopback => .Failed(explain(.NotLoopback))
+            ConnectError.TimedOut(s) => .Failed(explain(.TimedOut(s)))
+            ConnectError.Closed(s) => .Failed(explain(.Closed(s)))
+            ConnectError.Refused(s, why) => .Failed(explain(.Refused(s, why)))
+        }
+        let done = outcome is .Found(_)
+        steps.push(Step { hash, outcome: move outcome })
+        if done { break }
+    }
+    steps
+}
+
+/// Спрашивает один роутер. Если он не знает ответа, просит у него же визитки тех, кого он советует.
+fn visit(addr: std.sys.SocketAddr, move peer: Ntcp2Peer, target: [u8; 32], mut list: Vec<Candidate>) -> Outcome
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { ConnectError, Malformed, std.sys.IoError, std.os.Errno } {
+    let fd = std.sys.Net.connect(addr, .Some(CONNECT_TIMEOUT))?
+    defer std.sys.Net.close_quiet(move fd)
+    let link = Link.open(fd, move peer)?
+    let advice = match link.lookup(fd, target)? {
+        .Some(.Found(info)) => {
+            link.bye(fd)
+            return .Found(info)
+        }
+        .Some(.AskOthers(hashes)) => hashes
+        .Some(.Forged) => return .Failed("прислал поддельную визитку")
+        .None => return .Failed("не ответил на вопрос")
+    }
+    let added: u64 = 0
+    for i in 0..std.num.min(advice.len(), MAX_ADVICE) {
+        let hash = advice[i]
+        if is_known(list, hash) { continue }
+        if link.lookup(fd, hash)? is .Some(.Found(info)) {
+            // Роутер без пригодного адреса нам не поможет, но поиску не мешает.
+            if (try ntcp2_peer(info)) is .Ok((at, next)) {
+                list.push(Candidate { hash, addr: at, peer: next, asked: false })
+                added += 1
+            }
+        }
+    }
+    link.bye(fd)
+    .Advised(added)
+}

@@ -1,0 +1,154 @@
+/// AES-256-CBC без дополнения (FIPS 197, SP 800-38A): std отдаёт наружу только GCM.
+///
+/// Ключ слоя туннеля секретный, а время обращения к таблице выдаёт индекс. Поэтому таблиц и ветвлений по данным нет:
+/// замена байта вычисляется в поле AES, сразу для восьми байт, лежащих в одном u64.
+namespace i2pp
+
+pub struct Aes256 { keys: [u8; 240] }
+
+/// Единица в каждом из восьми байт.
+priv const LANES: u64 = 0x0101010101010101
+
+/// Умножение на x в поле AES.
+fn aes_double(b: u8) -> u8 { (b << 1) ^ ((b >> 7) * 0x1b) }
+
+/// Умножение в поле AES, восемь пар байт сразу.
+fn lanes_multiply(a: u64, b: u64) -> u64 {
+    let out: u64 = 0
+    let power = a
+    for i in 0..8 {
+        out = out ^ (power & ((b >> i) & LANES) * 0xff)
+        power = ((power & (LANES * 0x7f)) << 1) ^ (((power >> 7) & LANES) * 0x1b)
+    }
+    out
+}
+
+/// Обратный элемент поля: x^254. Ноль остаётся нулём, как и требует AES.
+fn lanes_invert(x: u64) -> u64 {
+    let x2 = lanes_multiply(x, x)
+    let x3 = lanes_multiply(x2, x)
+    let x6 = lanes_multiply(x3, x3)
+    let x12 = lanes_multiply(x6, x6)
+    let high = lanes_multiply(x12, x3)
+    for _ in 0..4 { high = lanes_multiply(high, high) }
+    lanes_multiply(lanes_multiply(high, x12), x2)
+}
+
+/// Циклический сдвиг каждого байта влево.
+@overflow(trap)
+fn lanes_rotate(x: u64, n: u64) -> u64 {
+    let low = LANES * ((1 << n) - 1)
+    ((x << n) & ~low) | ((x >> (8 - n)) & low)
+}
+
+fn sbox(x: u64) -> u64 {
+    let q = lanes_invert(x)
+    q ^ lanes_rotate(q, 1) ^ lanes_rotate(q, 2) ^ lanes_rotate(q, 3) ^ lanes_rotate(q, 4) ^ (LANES * 0x63)
+}
+
+fn inverse_sbox(x: u64) -> u64 {
+    lanes_invert(lanes_rotate(x, 1) ^ lanes_rotate(x, 3) ^ lanes_rotate(x, 6) ^ (LANES * 0x05))
+}
+
+fn sbox_word(x: u32) -> u32 { (sbox(x.to_u64()) & 0xffff_ffff).to_u32() }
+
+/// Кладёт младшие `n` байт `v`, начиная с младшего.
+fn store_le(mut out: [u8], at: u64, n: u64, v: u64) { for i in 0..n { out[at + i] = ((v >> (8 * i)) & 0xff).to_u8() } }
+
+/// SubBytes.
+fn substitute(mut b: [u8; 16]) {
+    for at in [0u64, 8] {
+        let v = sbox(std.bytes.load_u64_le(b, at))
+        store_le(mut b, at, 8, v)
+    }
+}
+
+/// InvSubBytes.
+fn substitute_back(mut b: [u8; 16]) {
+    for at in [0u64, 8] {
+        let v = inverse_sbox(std.bytes.load_u64_le(b, at))
+        store_le(mut b, at, 8, v)
+    }
+}
+
+pub fn Aes256.new(key: [u8; 32]) -> Aes256 {
+    let a = Aes256 { keys: [0; 240] }
+    for i in 0..32 { a.keys[i] = key[i] }
+    let round: u8 = 1
+    for w in 8..60 {
+        let at = w * 4
+        let t = std.bytes.load_u32_le(a.keys, at - 4)
+        if w % 8 == 0 {
+            t = sbox_word(t.rotate_right(8)) ^ round.to_u32()
+            round = aes_double(round)
+        } else if w % 8 == 4 { t = sbox_word(t) }
+        let next = std.bytes.load_u32_le(a.keys, at - 32) ^ t
+        store_le(mut a.keys, at, 4, next.to_u64())
+    }
+    a
+}
+
+fn Aes256.add_key(a: Aes256, mut b: [u8; 16], round: u64) {
+    for i in 0..16 { b[i] = b[i] ^ a.keys[round * 16 + i] }
+}
+
+fn Aes256.encrypt(a: Aes256, mut b: [u8; 16]) {
+    a.add_key(mut b, 0)
+    for round in 1..=14 {
+        let s: [u8; 16] = [0; 16]
+        // ShiftRows: строка r сдвигается на r столбцов.
+        for i in 0..16 { s[i] = b[(i + 4 * (i % 4)) % 16] }
+        substitute(mut s)
+        for c in 0..4 {
+            let all = s[4 * c] ^ s[4 * c + 1] ^ s[4 * c + 2] ^ s[4 * c + 3]
+            for r in 0..4 {
+                let v = s[4 * c + r]
+                b[4 * c + r] = if round == 14 { v } else { v ^ all ^ aes_double(v ^ s[4 * c + (r + 1) % 4]) }
+            }
+        }
+        a.add_key(mut b, round)
+    }
+}
+
+fn Aes256.decrypt(a: Aes256, mut b: [u8; 16]) {
+    for step in 0..14 {
+        let round = 14 - step
+        a.add_key(mut b, round)
+        let s: [u8; 16] = b
+        if round != 14 {
+            for c in 0..4 {
+                let all = b[4 * c] ^ b[4 * c + 1] ^ b[4 * c + 2] ^ b[4 * c + 3]
+                let twice = aes_double(aes_double(aes_double(all)))
+                for r in 0..4 {
+                    let v = b[4 * c + r]
+                    let far = aes_double(aes_double(v ^ b[4 * c + (r + 2) % 4]))
+                    s[4 * c + r] = v ^ all ^ twice ^ far ^ aes_double(v ^ b[4 * c + (r + 1) % 4])
+                }
+            }
+        }
+        for i in 0..16 { b[(i + 4 * (i % 4)) % 16] = s[i] }
+        substitute_back(mut b)
+    }
+    a.add_key(mut b, 0)
+}
+
+/// Шифрует на месте; `iv` становится последним блоком шифртекста, и цепочку можно продолжить.
+pub fn Aes256.cbc_encrypt(a: Aes256, mut iv: [u8; 16], mut data: [u8]) requires data.len % 16 == 0 {
+    for n in 0..data.len / 16 {
+        for i in 0..16 { iv[i] = iv[i] ^ data[n * 16 + i] }
+        a.encrypt(mut iv)
+        for i in 0..16 { data[n * 16 + i] = iv[i] }
+    }
+}
+
+/// Обратное к [[Aes256.cbc_encrypt]].
+pub fn Aes256.cbc_decrypt(a: Aes256, mut iv: [u8; 16], mut data: [u8]) requires data.len % 16 == 0 {
+    for n in 0..data.len / 16 {
+        let block: [u8; 16] = [0; 16]
+        for i in 0..16 { block[i] = data[n * 16 + i] }
+        let sealed: [u8; 16] = block
+        a.decrypt(mut block)
+        for i in 0..16 { data[n * 16 + i] = block[i] ^ iv[i] }
+        iv = sealed
+    }
+}

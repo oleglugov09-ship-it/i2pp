@@ -1,0 +1,19 @@
+namespace i2pp
+
+/// Эталон: `hashlib.sha256(bytes([3]) * 32 + b"20231114")`.
+test "routing key follows the UTC date" {
+    let want = "f84021c29f7a7acfd56363cf648bd3bc7ea828188ddf8db67d5f8d12d731e109"
+    assert std.enc.hex_32(routing_key([3; 32], 1_700_000_000_000)) == want
+    // Последняя миллисекунда того же дня и первая следующего.
+    assert std.enc.hex_32(routing_key([3; 32], 1_700_006_399_999)) == want
+    assert std.enc.hex_32(routing_key([3; 32], 1_700_006_400_000)) != want
+}
+
+test "distance is XOR read from the first byte" {
+    let key: [u8; 32] = [0x10; 32]
+    let near: [u8; 32] = [0x11; 32]
+    let far: [u8; 32] = [0x0f; 32]
+    assert is_closer(near, far, key)
+    assert !is_closer(far, near, key)
+    assert !is_closer(near, near, key)
+}

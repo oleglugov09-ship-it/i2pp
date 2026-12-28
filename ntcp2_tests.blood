@@ -1,0 +1,77 @@
+/// Эталон посчитан отдельной реализацией на Python (`cryptography`), порядок байт длины кадра сверен с живым i2pd 3.0.0.
+namespace i2pp
+
+priv const NOW_S: u64 = 1_700_000_000
+priv const CREATED: str = "52c7f4a0fdee22df9577c65ddea2c24b0fb635b80da1886df9620f4071a9bb2412e75f0b0cbd5f0fa1e2cc7305e7c0051e35b9e790aa120450cd97a14b1a9ff264656667"
+priv const FRAMES: str = "7ed89d97970a79f028be11f9ba9cfe3fb4a1b0464914bc23495cd2fec637834d7cafecf73d746d0cb2e33dd9a4b3a8"
+
+priv struct Started { hs: Ntcp2Handshake, request: std.bytes.Bytes }
+
+priv fn start() -> Started fails { Ntcp2Error } {
+    let random = [(i % 251).to_u8() for i in 0..LOCAL_ROUTER_SEED]
+    let router = LocalRouter.new(random, NOW_S * 1000, 99)
+    let peer = Ntcp2Peer { hash: [9; 32], static_key: std.crypto.x25519_public([3; 32]), iv: [8; 16], net_id: 99 }
+    let request = std.bytes.Bytes.new()
+    let hs = Ntcp2Handshake.start(move peer, router, [5; 32], "abc", NOW_S, mut request)?
+    Started { hs: move hs, request: move request }
+}
+
+/// Рукопожатие с ответом Боба `created`; возвращает SHA-256 от SessionConfirmed и сеанс.
+priv fn finish(created: [u8], now_s: u64) -> ([u8; 32], Ntcp2Session) fails { Ntcp2Error } {
+    let s = start()?
+    let padding = s.hs.created(created[0..CREATED_LEN], now_s)?
+    if padding != created.len - CREATED_LEN { fail .BadLength }
+    let out = std.bytes.Bytes.new()
+    let session = s.hs.confirm(created[CREATED_LEN..created.len], mut out)?
+    (std.crypto.sha256(out), session)
+}
+
+test "whole conversation matches the reference byte for byte" {
+    assert std.enc.hex_str(start()?.request) == "d23dd95d232dcf18a534957b2ef85ae836f83e0da040c3b3da336cb4375c24152d8d07778919dde192b824dc35e8ab5cb7c8a3266a0912903bdbd578f32f795f616263"
+    let (confirmed, session) = finish(std.enc.hex_decode_vec(CREATED)?, NOW_S)?
+    assert std.enc.hex_32(confirmed) == "a4d854f4ab03081258f93b5e1cfeeaf4186c40dce9781075bff49f3646b502b4"
+    let frames = std.enc.hex_decode_vec(FRAMES)?
+    let at: u64 = 0
+    for want in [b"\x00\x00\x04time".to_vec(), b"\xfe\x00\x01x".to_vec()] {
+        let size = session.frame_len(frames[at..at + 2])?
+        let blocks = session.open_frame(frames[at + 2..at + 2 + size])?
+        assert blocks.into_vec() == want
+        at += 2 + size
+    }
+    assert at == frames.len()
+    let sent = std.bytes.Bytes.new()
+    session.seal_frame(b"\x04\x00\x00", mut sent)?
+    assert std.enc.hex_str(sent) == "c395c8ca14a3cf18b3bbecaa2ab1994a22a1c8a0ec"
+}
+
+test "any changed byte of SessionCreated is refused" {
+    let good = std.enc.hex_decode_vec(CREATED)?
+    for i in 0..CREATED_LEN {
+        let bad = good.clone()
+        bad[i] = bad[i] ^ 1
+        assert (try finish(bad, NOW_S)) is .Err(_)
+    }
+}
+
+test "a clock more than a minute off is refused" {
+    let good = std.enc.hex_decode_vec(CREATED)?
+    assert (try finish(good, NOW_S + 60)) is .Ok(_)
+    assert (try finish(good, NOW_S + 61)) is .Err(Ntcp2Error.ClockSkew)
+    assert (try finish(good, NOW_S - 61)) is .Err(Ntcp2Error.ClockSkew)
+}
+
+test "a changed frame is refused" {
+    let frames = std.enc.hex_decode_vec(FRAMES)?
+    let (_, session) = finish(std.enc.hex_decode_vec(CREATED)?, NOW_S)?
+    let size = session.frame_len(frames[0..2])?
+    frames[2] = frames[2] ^ 1
+    assert (try session.open_frame(frames[2..2 + size])) is .Err(Ntcp2Error.NotAuthentic)
+}
+
+test "our own router info passes our own check" {
+    let random: [u8; 416] = [7; 416]
+    let router = LocalRouter.new(random, NOW_S * 1000, 99)
+    let info = parse_router_info(router.info)?
+    assert info.signature == Signature.Valid
+    assert property(info.options, "netId") == .Some("99")
+}

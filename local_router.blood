@@ -1,0 +1,65 @@
+/// Наш роутер: ключи и подписанная визитка. Адрес не публикуем, поэтому соединяться с нами нельзя, можем только мы.
+namespace i2pp
+
+pub struct LocalRouter {
+    /// Секретный ключ X25519 для NTCP2. Публичная половина лежит в визитке как `s`.
+    static_key: [u8; 32]
+    pub info: std.bytes.Bytes
+}
+
+/// Сколько случайных байт нужно [[LocalRouter.new]].
+pub const LOCAL_ROUTER_SEED: u64 = 416
+
+fn put_text(mut b: std.bytes.Bytes, s: str) requires s.len() <= 255 {
+    b.push_byte(s.len().to_u8())
+    b.push_str(s)
+}
+
+/// Ключи в `list` должны идти по алфавиту: подпись считается от этого порядка.
+fn put_mapping(mut b: std.bytes.Bytes, list: [(str, str)]) {
+    let body = std.bytes.Bytes.new()
+    for (k, v) in list {
+        put_text(mut body, k)
+        body.push_str("=")
+        put_text(mut body, v)
+        body.push_str(";")
+    }
+    b.push_u16_be(body.len().to_u16())
+    b.push_bytes(body)
+}
+
+fn bytes_32(d: [u8], at: u64) -> [u8; 32] requires at + 32 <= d.len {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = d[at + i] }
+    out
+}
+
+/// Создаёт роутер из случайных байт: 32 — ключ подписи, 32 — ключ NTCP2, 32 — ключ шифрования, 320 — заполнение.
+pub fn LocalRouter.new(random: [u8], now_ms: u64, net_id: u8) -> LocalRouter requires random.len == LOCAL_ROUTER_SEED {
+    let signing = bytes_32(random, 0)
+    let static_key = bytes_32(random, 32)
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(std.crypto.x25519_public(bytes_32(random, 64)))
+    b.push_bytes(random[96..416])
+    b.push_bytes(std.crypto.ed25519_public(signing))
+    b.push_byte(CERT_KEY)
+    b.push_u16_be(4)
+    b.push_u16_be(SIG_ED25519)
+    b.push_u16_be(CRYPTO_X25519)
+    b.push_u64_be(now_ms)
+    b.push_byte(1)
+    b.push_byte(14)
+    b.push_u64_be(0)
+    put_text(mut b, "NTCP2")
+    let public_text = i2p_base64(std.crypto.x25519_public(static_key))
+    put_mapping(mut b, [("s", public_text), ("v", "2")])
+    b.push_byte(0)
+    // U — недоступен извне, L — самая низкая полоса: пусть никто не строит через нас туннели.
+    put_mapping(mut b, [("caps", "LU"), ("netId", "$net_id"), ("router.version", "0.9.71")])
+    let signature = std.crypto.ed25519_sign_bytes(signing, b.view_of())
+    b.push_bytes(signature)
+    LocalRouter { static_key, info: move b }
+}
+
+/// Хеш RouterIdentity: ключи и сертификат, первые 391 байт визитки.
+pub fn LocalRouter.hash(r: LocalRouter) -> [u8; 32] { std.crypto.sha256(r.info.view_range(0, KEYS_LEN + 7)) }

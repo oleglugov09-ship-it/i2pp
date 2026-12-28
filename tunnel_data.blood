@@ -1,0 +1,167 @@
+/// Данные во входящем туннеле: расшифровка сообщений от шлюза и сборка кусков.
+/// Формат: https://i2p.net/en/docs/specs/tunnel-message/
+///
+/// Подписи у этих данных нет: шлюз видит и может изменить всё, что передаёт, а остальные узлы — испортить. Тайну содержимого в I2P хранит
+/// отдельный слой, garlic; его здесь ещё нет.
+namespace i2pp
+
+/// Шифр, который один узел накладывает на всё, что передаёт.
+struct Layer { data: Aes256, iv: Aes256 }
+
+/// Туннель к нам; данные входят через шлюз.
+pub struct InboundTunnel {
+    /// Номер, под которым туннель знает шлюз.
+    pub gateway_id: u32
+    /// Номер, под которым данные приходят нам.
+    our_id: u32
+    /// По слою на узел, начиная со шлюза.
+    layers: Vec<Layer>
+}
+
+/// Кусок сообщения I2NP.
+struct Fragment { message_id: u32, number: u64, last: bool, data: std.bytes.Bytes }
+
+/// Куски сообщений, пришедших ещё не целиком. Порядок прихода любой.
+pub struct Assembler { waiting: Vec<Fragment> }
+
+/// Сообщение I2NP, целиком прошедшее туннель.
+pub struct TunnelMessage { pub kind: u8, pub id: u32, pub body: std.bytes.Bytes }
+
+priv const TUNNEL_DATA: u8 = 18
+priv const TUNNEL_GATEWAY: u8 = 19
+/// Сообщение с произвольным содержимым.
+pub const I2NP_DATA: u8 = 20
+/// Зашифрованная часть сообщения туннеля.
+priv const LAYER: u64 = 1008
+/// Номер куска занимает шесть бит.
+priv const MAX_FRAGMENTS: u64 = 64
+/// Больше кусков не храним: недосланные сообщения не должны занимать память вечно.
+priv const MAX_WAITING: u64 = 2 * MAX_FRAGMENTS
+
+/// Дописывает блок с просьбой к шлюзу передать по туннелю `gateway_id` сообщение с телом `body`.
+pub fn put_gateway(gateway_id: u32, kind: u8, message_id: u32, now_ms: u64, body: [u8], mut out: std.bytes.Bytes)
+    requires body.len <= 60_000 {
+    let wrapped = std.bytes.Bytes.new()
+    wrapped.push_u32_be(gateway_id)
+    wrapped.push_u16_be((body.len + 16).to_u16())
+    // Внутри туннеля заголовок I2NP полный: срок в миллисекундах, длина и байт контрольной суммы.
+    wrapped.push_byte(kind)
+    wrapped.push_u32_be(message_id)
+    wrapped.push_u64_be(now_ms + 10_000)
+    wrapped.push_u16_be(body.len.to_u16())
+    wrapped.push_byte(std.crypto.sha256(body)[0])
+    wrapped.push_bytes(body)
+    put_i2np(TUNNEL_GATEWAY, message_id, now_ms / 1000 + 10, wrapped, mut out)
+}
+
+/// Снимает слои шифра с блока `b` кадра `d` и возвращает инструкции с кусками; `.None`, если блок не из этого туннеля.
+fn InboundTunnel.open(t: InboundTunnel, d: [u8], b: Block) -> Option<std.bytes.Bytes> fails { Malformed } {
+    if b.kind != BLOCK_I2NP { return .None }
+    let r = Reader { at: b.from, end: b.to }
+    let kind = r.byte(d)?
+    r.take(8)?
+    if kind != TUNNEL_DATA { return .None }
+    let id_at = r.take(4)?
+    if std.bytes.load_u32_be(d, id_at) != t.our_id { return .None }
+    let iv_at = r.take(16)?
+    let at = r.take(LAYER)?
+    if r.at != r.end { fail Malformed { at: r.at } }
+
+    let iv: [u8; 16] = [0; 16]
+    for i in 0..16 { iv[i] = d[iv_at + i] }
+    let plain: [u8; 1008] = [0; 1008]
+    for i in 0..LAYER { plain[i] = d[at + i] }
+    // Последний узел шифровал последним, поэтому снимаем с конца.
+    for n in 1..=t.layers.len() {
+        let layer = t.layers[t.layers.len() - n]
+        // IV шифруется до и после данных, чтобы узлы, сговорившись, не узнали по нему сообщение.
+        layer.iv.decrypt(mut iv)
+        let chain = iv
+        layer.data.cbc_decrypt(mut chain, mut plain)
+        layer.iv.decrypt(mut iv)
+    }
+
+    // Четыре байта суммы, ненулевое заполнение, ноль, полезная часть.
+    let from: u64 = 4
+    while from < LAYER && plain[from] != 0 { from += 1 }
+    if from == LAYER { fail Malformed { at } }
+    let payload = std.bytes.Bytes.new()
+    payload.push_bytes(plain[from + 1..LAYER])
+    let sum = sha256_2(payload, iv)
+    for i in 0..4 { if sum[i] != plain[i] { fail Malformed { at } } }
+    .Some(payload)
+}
+
+/// Разбирает инструкции доставки и куски до конца `d`.
+fn parse_fragments(d: [u8]) -> Vec<Fragment> fails { Malformed } {
+    let list: Vec<Fragment> = []
+    let r = Reader { at: 0, end: d.len }
+    while r.at < r.end {
+        let at = r.at
+        let flag = r.byte(d)?
+        let follow_on = flag & 0x80 != 0
+        // Первый кусок: доставка только нам, без задержки и расширений. Остальное в сети не используется.
+        if !follow_on && flag & 0b0111_0111 != 0 { fail Malformed { at } }
+        let whole = flag == 0
+        let message_id = if whole { 0 } else { std.bytes.load_u32_be(d, r.take(4)?) }
+        let size = r.u16(d)?.to_u64()
+        let from = r.take(size)?
+        let number = if follow_on { ((flag >> 1) & 0x3f).to_u64() } else { 0 }
+        if size == 0 || (follow_on && number == 0) { fail Malformed { at } }
+        let data = std.bytes.Bytes.new()
+        data.push_bytes(d[from..from + size])
+        list.push(Fragment { message_id, number, last: whole || (follow_on && flag & 1 != 0), data: move data })
+    }
+    list
+}
+
+/// Принимает кусок; возвращает сообщение, если он был недостающим.
+fn Assembler.add(mut a: Assembler, move f: Fragment) -> Option<std.bytes.Bytes> {
+    if f.number == 0 && f.last { return .Some(f.data) }
+    let id = f.message_id
+    for w in a.waiting { if w.message_id == id && w.number == f.number { return .None } }
+    if a.waiting.len() == MAX_WAITING { let _: Option<Fragment> = try a.waiting.remove(0) }
+    a.waiting.push(move f)
+
+    let total: u64 = 0
+    for w in a.waiting { if w.message_id == id && w.last { total = w.number + 1 } }
+    if total == 0 { return .None }
+    let out = std.bytes.Bytes.new()
+    for number in 0..total {
+        let found = false
+        for w in a.waiting {
+            if w.message_id == id && w.number == number {
+                out.push_bytes(w.data)
+                found = true
+            }
+        }
+        if !found { return .None }
+    }
+    a.waiting.retain(|w| w.message_id != id)
+    .Some(out)
+}
+
+fn parse_message(d: [u8]) -> TunnelMessage fails { Malformed } {
+    let r = Reader { at: 0, end: d.len }
+    let kind = r.byte(d)?
+    let id = std.bytes.load_u32_be(d, r.take(4)?)
+    r.take(8)?
+    let size = r.u16(d)?.to_u64()
+    let sum = r.byte(d)?
+    let from = r.take(size)?
+    if r.at != r.end || std.crypto.sha256(d[from..r.end])[0] != sum { fail Malformed { at: from } }
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(d[from..r.end])
+    TunnelMessage { kind, id, body: move body }
+}
+
+/// Сообщения, которые завершил блок `b` кадра `d`.
+pub fn InboundTunnel.receive(t: InboundTunnel, mut a: Assembler, d: [u8], b: Block) -> Vec<TunnelMessage> fails { Malformed } {
+    let done: Vec<TunnelMessage> = []
+    if t.open(d, b)? is .Some(payload) {
+        for f in parse_fragments(payload)? {
+            if a.add(f.clone()) is .Some(message) { done.push(parse_message(message)?) }
+        }
+    }
+    done
+}

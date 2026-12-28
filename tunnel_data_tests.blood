@@ -1,0 +1,79 @@
+/// Эталонное сообщение туннеля собрано отдельной реализацией шлюза на Python, `check/bob.py`.
+namespace i2pp
+
+priv const SEALED: str = "80878e957e45a670dcc5c06caf2e7c529d34f17e3d4612be3dfef867fe45629f2d8c1d2b773a16afdb142420f9256631339492bff51e671d26524d2698d7dc41c6bdd7e37df1772e653aeb337b78a1e3f7ed59c4392286988687f8675fa21b664e3e238a4172ae6513a815dee740940a3e035bf0c7babd2a3a27148f9cd948016d85f14039a424797e248527033f0f0d6d92a2728e545429b9c5ee97ce4aa93a9527f0686bb24494766ee0adcc5024b7b023cace4d34801ab5105330c0a58da10b0e4d35751f42549bc5d2fe519faeafd6cd3a338b8aa73d6221d6c699c4dce370b9a0ae315f7729f92c17bd5d6bb460c507bec8e305f6d77f77dffe1eaec584c0cc66cd5499a06a7831807ce3dcfdf7414098849a98c8f85802d6f87f82c267e11b40496712e51e230e8036aec49f96d62d4ee7e066ef9d4bd7392b47bfb70d7d1e8b13ea1234389546bd149ee7b32e120bc326104023c21bb1202ffd2cacd4ec9774d9dadd3b5d77deebdce496765d64e51d79bafea4619d476d6abdb2910720bd004281924da09f99972a840136e354ab1c13902baa6ee329c11855276944b98c8dd83f2c807088700ec989982b0108229bdbf4ea7c3ce89b2684e7a3b960a43b62a3b9b6d4a7f1acfe7591ea85e8218ca65509e02e71b9097fac86b77319b9e2f2ad0db4bd9745341822ac035923d53b7a7d1364c1691f53a4d94f7f1af1a1572583c334abf870b122f777b401422bd29e8c103e64a93462f8cec2994920b03961ff437816dcd61b6c695e063bbf60f24e3a5eef014b664ef135a79686fe96b58c207974598a68c920e969664f0e5cd9d50ac39ac536704299ea0785d5059ff0fc72a48729653c3562a8a4ddad7d508a84fd219a8b97e3c4e7c7ad3429edd8f3eb25cc7937a23e71004de73aaac98fc423fc55fafb9efdd44b42a7ada99c2e94c8d1ffc1be467b51760fe14e93b428b694a70d70c8f778752a0ca76d1e20ea3f874d426280beab37c11af2e09b0e048c30e7ba02557da0909fdb55d3a916b1a977f38a2299b066c6a99fcbb7de1574676df74b334684282a60248a54c697fac4c4a10bfb144f2ff2677c00a6374fd62b72a966cf055df63844bde954be76fb06ef35a42991034d1dc5238e47bb1a85dde66f9049dcf9b756b58626a96d0ca4e664f9f9b59a62606abb640b5cfed0ca3cd45d1fa67e1dd0b1c6e9895691b7f85a5af00f1db08a948ad3f6820d14c037075b6faa4aaa1e1fef0bf461f57286c4d926c301b4fde31da5d8a6f4af7e44504e7e314a764a54dcd7b623a7e7605c9640e4505f78c2232adfd90422de3c6c06db8cb2e7a411d31f82bdd0210a3569effff4b536e352ebd5b5ffcf40ea1fdf443ad2547c05411db648c7656ab3a24c2593c6c88af8ed17d30bac9c59f21bb73487b91f3b3eaee5ac09b25aba25852061e4236e"
+
+/// Блок TunnelData с байтами `hex`.
+priv fn data_frame(raw: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_i2np(18, 1, 0, raw, mut out)
+    out
+}
+
+priv fn deliver(raw: [u8]) -> Vec<TunnelMessage> fails { Malformed, Ntcp2Error } {
+    let frame = data_frame(raw)
+    let a = Assembler { waiting: [] }
+    send()?.request.tunnel.receive(mut a, frame, parse_blocks(frame)?[0])?
+}
+
+priv fn part(number: u64, last: bool, text: str) -> Fragment {
+    let data = std.bytes.Bytes.new()
+    data.push_str(text)
+    Fragment { message_id: 7, number, last, data: move data }
+}
+
+test "tunnel message from the reference gateway is opened" {
+    let got = deliver(std.enc.hex_decode_vec(SEALED)?)?
+    assert got.len() == 1
+    assert got[0].kind == I2NP_DATA && got[0].id == 0x01020304
+    assert got[0].body.view_of() == std.bytes.of_str("привет").view_of()
+}
+
+test "any changed byte of a tunnel message is refused or harmless" {
+    let good = std.enc.hex_decode_vec(SEALED)?
+    // Первые четыре байта — номер туннеля: с чужим номером сообщение не наше.
+    for i in 0..good.len() {
+        let bad = good.clone()
+        bad[i] = bad[i] ^ 0x40
+        let got: Option<Vec<TunnelMessage>> = try deliver(bad)
+        // Порча заполнения не затронет содержимого, и сумма её не покрывает.
+        if got is .Some(list) { for m in list { assert m.body.view_of() == std.bytes.of_str("привет").view_of() } }
+    }
+}
+
+test "fragments assemble in any order, and duplicates change nothing" {
+    for order in [[0u64, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+        let a = Assembler { waiting: [] }
+        let text = ["раз ", "два ", "три"]
+        for n in 0..3 {
+            let i = order[n]
+            let got = a.add(part(i, i == 2, text[i]))
+            if n < 2 {
+                assert got is .None
+                assert a.add(part(i, i == 2, "чужое")) is .None
+            } else {
+                let .Some(whole) = got else { fail std.Malformed { at: 0 } }
+                assert whole.view_of() == std.bytes.of_str("раз два три").view_of()
+            }
+        }
+        assert a.waiting.is_empty()
+    }
+}
+
+test "unfinished fragments do not pile up" {
+    let a = Assembler { waiting: [] }
+    for i in 0..500 {
+        let f = part(1, false, "x")
+        f.message_id = i.to_u32()
+        assert a.add(move f) is .None
+    }
+    assert a.waiting.len() == MAX_WAITING
+}
+
+test "instructions we do not support are refused" {
+    for flag in [0x20u8, 0x40, 0x60, 0x10, 0x04, 0x01, 0x80] {
+        let d: [u8; 50] = [1; 50]
+        d[0] = flag
+        assert (try parse_fragments(d)) is .Err(_)
+    }
+}

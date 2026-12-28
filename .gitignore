@@ -1,0 +1,7 @@
+.blood/
+.blood-cache/
+target/
+# Файлы роутера: в них свой адрес и ключи
+*.info
+*.keys
+__pycache__/

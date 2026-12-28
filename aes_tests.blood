@@ -1,0 +1,40 @@
+namespace i2pp
+
+priv fn hex_32(s: str) -> [u8; 32] fails { std.Malformed } {
+    let out: [u8; 32] = [0; 32]
+    std.enc.hex_decode(s, mut out)?
+    out
+}
+
+/// NIST SP 800-38A, F.2.5, первые два блока.
+test "AES-256-CBC matches the NIST vector both ways" {
+    let key = hex_32("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4")?
+    let plain = hex_32("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51")?
+    let sealed = hex_32("f58c4c04d6e5f1ba779eabfb5f7bfbd69cfc4e967edb808d679f777bc6702c7d")?
+    let iv: [u8; 16] = [0; 16]
+    for i in 0..16 { iv[i] = i.to_u8() }
+    let back_iv = iv
+    let data = plain
+    Aes256.new(key).cbc_encrypt(mut iv, mut data)
+    assert data == sealed
+    for i in 0..16 { assert iv[i] == sealed[16 + i] }
+    Aes256.new(key).cbc_decrypt(mut back_iv, mut data)
+    assert data == plain
+    assert back_iv == iv
+}
+
+/// 1008 байт проводят через замену все 256 значений байта. Эталон: `cryptography` на Python.
+test "long AES-256-CBC matches the reference both ways" {
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32 { key[i] = (i * 31 % 256).to_u8() }
+    let plain: [u8; 1008] = [0; 1008]
+    for i in 0..1008 { plain[i] = ((i * i + 3 * i) % 256 ^ i / 256).to_u8() }
+    let iv: [u8; 16] = [0; 16]
+    for i in 0..16 { iv[i] = (100 + i).to_u8() }
+    let back_iv = iv
+    let data = plain
+    Aes256.new(key).cbc_encrypt(mut iv, mut data)
+    assert std.enc.hex_32(std.crypto.sha256(data)) == "8054f47f11a993d20b240d6c4e36a8c15a220842b61aca9d527cce62578b2903"
+    Aes256.new(key).cbc_decrypt(mut back_iv, mut data)
+    assert data == plain
+}

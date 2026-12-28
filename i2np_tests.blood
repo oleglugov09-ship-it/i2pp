@@ -1,0 +1,88 @@
+namespace i2pp
+
+priv fn router() -> LocalRouter {
+    let random: [u8; 416] = [7; 416]
+    LocalRouter.new(random, 1_700_000_000_000, 99)
+}
+
+/// Кадр с одним сообщением I2NP.
+priv fn message(kind: u8, body: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(3)
+    b.push_u16_be((body.len + 9).to_u16())
+    b.push_byte(kind)
+    b.push_u64_be(0)
+    b.push_bytes(body)
+    b
+}
+
+priv fn store(key: [u8; 32], token: u32, raw: [u8]) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(key)
+    body.push_byte(0)
+    body.push_u32_be(token)
+    if token != 0 { for _ in 0..36 { body.push_byte(1) } }
+    let packed = std.compress.gzip.compress(raw)
+    body.push_u16_be(packed.len().to_u16())
+    body.push_bytes(packed)
+    message(1, body)
+}
+
+priv fn answer(frame: [u8], key: [u8; 32]) -> Option<Answer> fails { Malformed } { parse_answer(frame, parse_blocks(frame)?[0], key)? }
+
+test "lookup has the layout from the specification" {
+    let b = std.bytes.Bytes.new()
+    put_lookup([1; 32], [2; 32], 0x01020304, 0x0a0b0c0d, mut b)
+    assert std.enc.hex_str(b) == "03004c02010203040a0b0c0d${std.enc.hex_32([1; 32])}${std.enc.hex_32([2; 32])}080000"
+}
+
+test "a stored router info is found with and without a reply token" {
+    let r = router()
+    for token in [0u32, 5] {
+        let .Some(.Found(info)) = answer(store(r.hash(), token, r.info), r.hash())? else { assert false; return }
+        assert info.hash == r.hash()
+    }
+}
+
+test "a wrong router or a broken signature is forged" {
+    let r = router()
+    let other: [u8; 32] = [3; 32]
+    assert answer(store(other, 0, r.info), other)? is .Some(.Forged)
+    let bad = std.bytes.Bytes.new()
+    bad.push_bytes(r.info)
+    bad.set(bad.len() - 1, bad.byte(bad.len() - 1) ^ 1)
+    assert answer(store(r.hash(), 0, bad), r.hash())? is .Some(.Forged)
+}
+
+test "an answer about another key is ignored" {
+    let r = router()
+    assert answer(store(r.hash(), 0, r.info), [3; 32])? is .None
+}
+
+test "a gzip bomb is refused" {
+    let zeros = [0u8 for _ in 0..1_000_000]
+    assert (try answer(store([3; 32], 0, zeros), [3; 32])) is .Err(_)
+}
+
+test "a search reply lists other routers" {
+    let body = std.bytes.Bytes.new()
+    body.push_bytes([3u8; 32])
+    body.push_byte(2)
+    for n in [4u8, 5, 6] { for _ in 0..32 { body.push_byte(n) } }
+    let .Some(.AskOthers(list)) = answer(message(3, body), [3; 32])? else { assert false; return }
+    assert list.len() == 2
+    assert list[1] == [5; 32]
+}
+
+test "damaged answers never trap" {
+    let r = router()
+    let good = store(r.hash(), 5, r.info)
+    for i in 0..good.len() {
+        let bad = std.bytes.Bytes.new()
+        bad.push_bytes(good)
+        bad.set(i, good.byte(i) ^ 0xff)
+        let _ = try answer(bad, r.hash())
+    }
+    // Обрезан не кадр, а сообщение внутри блока.
+    for to in 3..good.len() { assert (try parse_answer(good, Block { kind: 3, from: 3, to }, r.hash())) is .Err(_) }
+}

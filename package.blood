@@ -1,0 +1,6 @@
+/// Учебная нода I2P. Пока умеет читать RouterInfo.
+Package {
+    name: "i2pp"
+    version: "0.1.0"
+    entry: "i2pp.main"
+}

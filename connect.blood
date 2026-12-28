@@ -1,0 +1,225 @@
+/// Живое соединение NTCP2: сокет, время и случайные байты вокруг [[Ntcp2Handshake]].
+namespace i2pp
+
+pub enum ConnectError {
+    /// Подпись визитки неверна или её типа мы не знаем.
+    Unsigned
+    /// В визитке нет пригодного адреса NTCP2.
+    NoAddress
+    /// Нода учебная: наружу не ходит, чтобы не мешать настоящей сети.
+    NotLoopback
+    TimedOut(str)
+    Closed(str)
+    Refused(str, Ntcp2Error)
+}
+
+priv const CONNECT_TIMEOUT: std.os.Timespec = std.os.Timespec { sec: 5, nsec: 0 }
+priv const STEP_TIMEOUT_NS: u64 = 5_000_000_000
+
+/// Адрес и ключи Боба из его проверенной визитки.
+pub fn ntcp2_peer(info: RouterInfo) -> (std.sys.SocketAddr, Ntcp2Peer) fails { ConnectError } {
+    let net_id = (property(info.options, "netId") ?? "2").parse_u64() ?? 256
+    if net_id > 255 { fail .NoAddress }
+    for a in info.addresses {
+        if a.transport != "NTCP2" { continue }
+        let .Some(host) = property(a.options, "host") else { continue }
+        let .Some(port) = property(a.options, "port") else { continue }
+        let .Some(s) = property(a.options, "s") else { continue }
+        let .Some(i) = property(a.options, "i") else { continue }
+        let key = i2p_base64_decode(s)
+        let iv_bytes = i2p_base64_decode(i)
+        if key.len() != 32 || iv_bytes.len() != 16 { continue }
+        let shown = if host.contains(":") { "[$host]:$port" } else { "$host:$port" }
+        let .Ok(addr) = (try std.sys.SocketAddr.parse_bytes(shown)) else { continue }
+        if !host.starts_with("127.") && host != "::1" { fail .NotLoopback }
+        let iv: [u8; 16] = [0; 16]
+        for n in 0..16 { iv[n] = iv_bytes[n] }
+        return (addr, Ntcp2Peer { hash: info.hash, static_key: bytes_32(key, 0), iv, net_id: net_id.to_u8() })
+    }
+    fail .NoAddress
+}
+
+/// Пустой ответ означает, что строка не разобрана.
+pub fn i2p_base64_decode(s: str) -> Vec<u8> {
+    std.enc.base64_decode_vec(s.replace("-", "+").replace("~", "/"), .Standard) ?? []
+}
+
+/// Ждёт ровно `n` байт, но не дольше [[STEP_TIMEOUT_NS]].
+fn receive(fd: std.os.Fd, n: u64, step: str) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Clock } fails { ConnectError } {
+    let out = std.bytes.Bytes.new()
+    let start = std.sys.Clock.now()
+    while out.len() < n {
+        if (try std.sys.Net.recv_upto(fd, mut out, n - out.len())) is .Ok(got) {
+            if got == 0 { fail .Closed(step.clone()) }
+        } else {
+            // Сокет неблокирующий: данных пока нет. Настоящая ошибка тоже закончится тайм-аутом.
+            if std.sys.Clock.now() - start > STEP_TIMEOUT_NS { fail .TimedOut(step.clone()) }
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+    }
+    out
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+/// Установленное соединение. Сокет отдельно: закрывает его тот, кто открыл.
+pub struct Link {
+    session: Ntcp2Session
+    /// Хеш нашего роутера: под этим именем нас знает собеседник.
+    pub our_hash: [u8; 32]
+    received: u64
+}
+
+/// Новый, одноразовый роутер.
+pub fn new_router(net_id: u8) -> LocalRouter needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    LocalRouter.new(std.sys.Random.bytes(LOCAL_ROUTER_SEED)?, now_ms(), net_id)
+}
+
+/// Проводит рукопожатие от имени одноразового роутера.
+pub fn Link.open(fd: std.os.Fd, move peer: Ntcp2Peer) -> Link
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { ConnectError, std.sys.IoError, std.os.Errno } {
+    let router = new_router(peer.net_id)?
+    Link.open_as(fd, move peer, router)?
+}
+
+/// Проводит рукопожатие от имени `router`.
+pub fn Link.open_as(fd: std.os.Fd, move peer: Ntcp2Peer, router: LocalRouter) -> Link
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { ConnectError, std.sys.IoError, std.os.Errno } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let random = std.sys.Random.bytes(64)?
+    let padding = random[32..32 + random[63].to_u64() % 32]
+
+    let out = std.bytes.Bytes.new()
+    let hs = match (try Ntcp2Handshake.start(move peer, router, bytes_32(random, 0), padding, now_ms() / 1000, mut out)) {
+        .Ok(v) => v
+        .Err(e) => fail .Refused("SessionRequest", e)
+    }
+    std.sys.Net.send(fd, out)?
+
+    let head = receive(fd, CREATED_LEN, "SessionCreated")?
+    let padding_len = match (try hs.created(head, now_ms() / 1000)) {
+        .Ok(v) => v
+        .Err(e) => fail .Refused("SessionCreated", e)
+    }
+    let their_padding = receive(fd, padding_len, "SessionCreated")?
+    out.clear()
+    let session = match (try hs.confirm(their_padding, mut out)) {
+        .Ok(v) => v
+        .Err(e) => fail .Refused("SessionConfirmed", e)
+    }
+    std.sys.Net.send(fd, out)?
+    Link { session: move session, our_hash: router.hash(), received: 0 }
+}
+
+/// Ждёт следующий кадр и возвращает его блоки.
+pub fn Link.next(mut link: Link, fd: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Clock } fails { ConnectError } {
+    let step = "кадр ${link.received + 1}"
+    let hidden = receive(fd, 2, step)?
+    let size = match (try link.session.frame_len(hidden)) {
+        .Ok(v) => v
+        .Err(e) => fail .Refused(step, e)
+    }
+    let sealed = receive(fd, size, step)?
+    let blocks = match (try link.session.open_frame(sealed)) {
+        .Ok(v) => v
+        .Err(e) => fail .Refused(step, e)
+    }
+    link.received += 1
+    blocks
+}
+
+pub fn Link.send(mut link: Link, fd: std.os.Fd, blocks: [u8]) needs { std.sys.Net } fails { ConnectError, std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    if (try link.session.seal_frame(blocks, mut out)) is .Err(e) { fail .Refused("отправка", e) }
+    std.sys.Net.send(fd, out)?
+}
+
+/// Прощается: блок Termination, сколько кадров принято и причина 0, обычное закрытие.
+pub fn Link.bye(mut link: Link, fd: std.os.Fd) needs { std.sys.Net } {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(4)
+    b.push_u16_be(9)
+    b.push_u64_be(link.received)
+    b.push_byte(0)
+    // Собеседник мог уйти первым: на итог это не влияет.
+    let _: Option<()> = try link.send(fd, b)
+}
+
+/// Спрашивает визитку роутера `key` и ждёт ответ. `.None` — собеседник говорил о другом или разорвал сеанс.
+pub fn Link.lookup(mut link: Link, fd: std.os.Fd, key: [u8; 32]) -> Option<Answer>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { ConnectError, Malformed, std.sys.IoError, std.os.Errno } {
+    let message_id = std.bytes.load_u32_be(std.sys.Random.bytes(4)?, 0)
+    let request = std.bytes.Bytes.new()
+    put_lookup(key, link.our_hash, message_id, now_ms() / 1000 + 10, mut request)
+    link.send(fd, request)?
+    // Болтливый собеседник не должен держать нас вечно.
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < STEP_TIMEOUT_NS {
+        let frame = link.next(fd)?
+        for b in parse_blocks(frame)? {
+            if b.kind == 4 { return .None }
+            let answer = parse_answer(frame, b, key)?
+            if answer is .Some(_) { return answer }
+        }
+    }
+    .None
+}
+
+/// Просьба к `hops` построить туннель к `our_hash` и блок, который надо отправить первому из них.
+pub fn ask_tunnel(hops: [Hop], our_hash: [u8; 32]) -> (BuildRequest, std.bytes.Bytes)
+    needs { std.sys.Clock, std.sys.Random } fails { ConnectError, std.os.Errno } requires hops.len >= 1 && hops.len <= MAX_HOPS {
+    let out = std.bytes.Bytes.new()
+    match (try BuildRequest.new(hops, our_hash, std.sys.Random.bytes(BUILD_RANDOM)?, now_ms(), mut out)) {
+        .Ok(request) => (request, out)
+        .Err(e) => fail .Refused("просьба о туннеле", e)
+    }
+}
+
+/// Ждёт ответ на просьбу о туннеле от последнего узла. `.None` — ответа не было.
+pub fn Link.built(mut link: Link, fd: std.os.Fd, request: BuildRequest) -> Option<BuildAnswer>
+    needs { std.sys.Net, std.sys.Clock } fails { ConnectError, Malformed } {
+    let step = "просьба о туннеле"
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < STEP_TIMEOUT_NS {
+        let frame = link.next(fd)?
+        for b in parse_blocks(frame)? {
+            if b.kind == 4 { return .None }
+            let answer = try { request.answer(frame, b)? } catch {
+                Malformed { at } => fail Malformed { at }
+                Ntcp2Error.NotAuthentic => fail .Refused(step, .NotAuthentic)
+                _ => fail .Refused(step, .BadLength)
+            }
+            if answer is .Some(_) { return answer }
+        }
+    }
+    .None
+}
+
+/// Просьба к шлюзу передать `body` по туннелю и номер, под которым сообщение придёт.
+pub fn through_gateway(tunnel: InboundTunnel, body: [u8]) -> (u32, std.bytes.Bytes)
+    needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } requires body.len <= 60_000 {
+    let message_id = std.bytes.load_u32_be(std.sys.Random.bytes(4)?, 0)
+    let out = std.bytes.Bytes.new()
+    put_gateway(tunnel.gateway_id, I2NP_DATA, message_id, now_ms(), body, mut out)
+    (message_id, out)
+}
+
+/// Ждёт от последнего узла сообщение `message_id`. `.None` — не дождались.
+pub fn Link.delivered(mut link: Link, fd: std.os.Fd, tunnel: InboundTunnel, message_id: u32) -> Option<TunnelMessage>
+    needs { std.sys.Net, std.sys.Clock } fails { ConnectError, Malformed } {
+    let assembler = Assembler { waiting: [] }
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < STEP_TIMEOUT_NS {
+        let frame = link.next(fd)?
+        for b in parse_blocks(frame)? {
+            if b.kind == 4 { return .None }
+            for m in tunnel.receive(mut assembler, frame, b)? {
+                if m.id == message_id && m.kind == I2NP_DATA { return .Some(m.clone()) }
+            }
+        }
+    }
+    .None
+}

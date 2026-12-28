@@ -1,0 +1,68 @@
+namespace i2pp
+
+/// RouterInfo, подписанный известным ключом: чужие файлы с адресами в репозитории не нужны.
+priv fn sample(sig_type: u16, host: str) -> std.bytes.Bytes {
+    let seed: [u8; 32] = [7; 32]
+    let b = std.bytes.Bytes.new()
+    for _ in 0..352 { b.push_byte(1) }
+    b.push_bytes(std.crypto.ed25519_public(seed))
+    b.push_byte(5)
+    b.push_u16_be(4)
+    b.push_u16_be(sig_type)
+    b.push_u16_be(4)
+    b.push_u64_be(1_700_000_000_000)
+    b.push_byte(2)
+    b.push_byte(3)
+    b.push_u64_be(0)
+    put_text(mut b, "NTCP2")
+    put_mapping(mut b, [("host", host.clone()), ("port", "4567"), ("v", "2")])
+    b.push_byte(9)
+    b.push_u64_be(0)
+    put_text(mut b, "SSU2")
+    put_mapping(mut b, [("v", "2")])
+    b.push_byte(0)
+    put_mapping(mut b, [("router.version", "0.9.68")])
+    let signature = std.crypto.ed25519_sign_bytes(seed, b.view_of())
+    b.push_bytes(signature)
+    b
+}
+
+priv fn signature_of(d: [u8]) -> Option<Signature> {
+    if (try parse_router_info(d)) is .Ok(info) { .Some(info.signature) } else { .None }
+}
+
+test "valid router info is reported in full" {
+    let info = parse_router_info(sample(7, "192.0.2.1"))?
+    assert info.signature == Signature.Valid
+    let text = report(info)
+    assert text.contains("Опубликован:  2023-11-14T22:13:20Z\n")
+    assert text.contains("Версия:       0.9.68\n")
+    assert text.contains("  NTCP2 192.0.2.1:4567\n")
+    assert text.contains("  SSU2 без публичного адреса\n")
+}
+
+test "IPv6 is bracketed and control characters are not printed" {
+    assert report(parse_router_info(sample(7, "2001:db8::1"))?).contains("NTCP2 [2001:db8::1]:4567\n")
+    assert report(parse_router_info(sample(7, "a\u{1b}[2Jb"))?).contains("NTCP2 a?[2Jb:4567\n")
+}
+
+test "unknown signature type is not called valid" {
+    assert signature_of(sample(1, "192.0.2.1")) == .Some(Signature.Unsupported(1))
+}
+
+test "any changed byte stops the file from being valid" {
+    let good = sample(7, "192.0.2.1")
+    for i in 0..good.len() {
+        let bad = std.bytes.Bytes.new()
+        bad.push_bytes(good)
+        bad.set(i, good.byte(i) ^ 1)
+        assert signature_of(bad) != .Some(Signature.Valid)
+    }
+}
+
+test "every truncation and a trailing byte are refused" {
+    let good = sample(7, "192.0.2.1")
+    for n in 0..good.len() { assert signature_of(good.view_range(0, n)) == .None }
+    good.push_byte(0)
+    assert signature_of(good) == .None
+}

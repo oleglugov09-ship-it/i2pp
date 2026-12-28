@@ -1,0 +1,82 @@
+/// I2NP: сообщения между роутерами. Пока один вопрос — «дай визитку роутера с таким хешем» — и ответы на него.
+/// Формат: https://i2p.net/en/docs/specs/i2np/
+namespace i2pp
+
+pub enum Answer {
+    /// Визитка найдена: хеш совпал с запрошенным, подпись верна.
+    Found(RouterInfo)
+    /// Собеседник не знает и советует спросить этих. Список ничем не подтверждён.
+    AskOthers(Vec<[u8; 32]>)
+    /// Прислали не ту визитку или с неверной подписью.
+    Forged
+}
+
+priv const BLOCK_I2NP: u8 = 3
+priv const DATABASE_STORE: u8 = 1
+priv const DATABASE_LOOKUP: u8 = 2
+priv const DATABASE_SEARCH_REPLY: u8 = 3
+/// Настоящие визитки занимают единицы килобайт; больше не распаковываем.
+priv const MAX_ROUTER_INFO: u64 = 65536
+
+/// Дописывает блок NTCP2 с сообщением I2NP.
+fn put_i2np(kind: u8, message_id: u32, expires_s: u64, body: [u8], mut out: std.bytes.Bytes) {
+    out.push_byte(BLOCK_I2NP)
+    out.push_u16_be((body.len + 9).to_u16())
+    out.push_byte(kind)
+    out.push_u32_be(message_id)
+    out.push_u32_be(expires_s.to_u32())
+    out.push_bytes(body)
+}
+
+/// Дописывает блок NTCP2 с DatabaseLookup. Ответ придёт прямо в это соединение, если `from` — хеш нашего роутера.
+pub fn put_lookup(key: [u8; 32], from: [u8; 32], message_id: u32, expires_s: u64, mut out: std.bytes.Bytes) {
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(key)
+    body.push_bytes(from)
+    // Искать RouterInfo, ответить напрямую и без дополнительного шифрования.
+    body.push_byte(0b1000)
+    // Исключать из ответа некого.
+    body.push_u16_be(0)
+    put_i2np(DATABASE_LOOKUP, message_id, expires_s, body, mut out)
+}
+
+/// Ответ на вопрос о `key` в блоке `b` кадра `d`; `.None`, если блок о другом.
+pub fn parse_answer(d: [u8], b: Block, key: [u8; 32]) -> Option<Answer> fails { Malformed } {
+    if b.kind != BLOCK_I2NP { return .None }
+    let r = Reader { at: b.from, end: b.to }
+    let kind = r.byte(d)?
+    // Номер сообщения и срок годности: ответ узнаём по ключу, а соединение живёт секунды.
+    r.take(8)?
+    if kind != DATABASE_STORE && kind != DATABASE_SEARCH_REPLY { return .None }
+    let key_at = r.take(32)?
+    if bytes_32(d, key_at) != key { return .None }
+    if kind == DATABASE_STORE { r.stored_router(d, key)? } else { r.other_routers(d)? }
+}
+
+/// Остаток DatabaseStore после ключа.
+fn Reader.stored_router(mut r: Reader, d: [u8], key: [u8; 32]) -> Option<Answer> fails { Malformed } {
+    // Младшие четыре бита — вид записи, 0 — RouterInfo.
+    if r.byte(d)? & 0x0f != 0 { return .None }
+    let token_at = r.take(4)?
+    // С токеном идут туннель и роутер, куда слать подтверждение. Мы его не шлём.
+    if std.bytes.load_u32_be(d, token_at) != 0 { r.take(36)? }
+    let size = r.u16(d)?.to_u64()
+    let at = r.take(size)?
+    let raw = std.compress.gzip.decompress(d[at..at + size], MAX_ROUTER_INFO) catch { _ => fail Malformed { at } }
+    // Место внутри распакованной визитки в кадре не показать, поэтому называем её начало.
+    let info = parse_router_info(raw) catch { Malformed { .. } => fail Malformed { at } }
+    if info.hash != key || info.signature != Signature.Valid { return .Some(.Forged) }
+    .Some(.Found(info))
+}
+
+/// Остаток DatabaseSearchReply после ключа.
+fn Reader.other_routers(mut r: Reader, d: [u8]) -> Option<Answer> fails { Malformed } {
+    let list: Vec<[u8; 32]> = []
+    for _ in 0..r.byte(d)?.to_u64() {
+        let at = r.take(32)?
+        list.push(bytes_32(d, at))
+    }
+    // Имя отвечающего; он мог написать что угодно.
+    r.take(32)?
+    .Some(.AskOthers(list))
+}

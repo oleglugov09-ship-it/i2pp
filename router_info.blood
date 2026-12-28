@@ -1,0 +1,155 @@
+/// Разбор RouterInfo: визитки, которую роутер I2P публикует о себе в NetDB.
+/// Формат: https://i2p.net/en/docs/specs/common-structures/
+namespace i2pp
+
+/// Байты не складываются в RouterInfo; `at` — место, где это стало ясно.
+@derive(Copy)
+pub struct Malformed { pub at: u64 }
+
+@derive(Copy, Eq)
+pub enum Signature {
+    Valid
+    Invalid
+    /// Тип подписи, который мы не проверяем. Номер из спецификации.
+    Unsupported(u16)
+}
+
+pub struct Property { pub key: str, pub value: str }
+
+pub struct RouterAddress { pub cost: u8, pub transport: str, pub options: Vec<Property> }
+
+pub struct RouterInfo {
+    /// SHA-256 от RouterIdentity: имя роутера в сети.
+    pub hash: [u8; 32]
+    /// Ключ X25519 для просьб о туннелях; у роутеров со старым ElGamal его нет.
+    pub encryption_key: Option<[u8; 32]>
+    pub published_ms: u64
+    pub addresses: Vec<RouterAddress>
+    pub options: Vec<Property>
+    pub signature: Signature
+}
+
+/// 256 байт ключа шифрования и 128 байт ключа подписи, затем сертификат.
+priv const KEYS_LEN: u64 = 384
+priv const CERT_NULL: u8 = 0
+priv const CERT_KEY: u8 = 5
+priv const SIG_DSA_SHA1: u16 = 0
+priv const SIG_ED25519: u16 = 7
+priv const CRYPTO_ELGAMAL: u16 = 0
+priv const CRYPTO_X25519: u16 = 4
+
+/// Место чтения. Любой шаг за конец данных — ошибка, а не ловушка.
+@derive(Copy)
+struct Reader { at: u64, end: u64 }
+
+/// Забирает `n` байт и возвращает, где они начались.
+fn Reader.take(mut r: Reader, n: u64) -> u64 fails { Malformed } {
+    if n > r.end - r.at { fail Malformed { at: r.at } }
+    let from = r.at
+    r.at += n
+    from
+}
+
+fn Reader.byte(mut r: Reader, d: [u8]) -> u8 fails { Malformed } {
+    let at = r.take(1)?
+    d[at]
+}
+
+fn Reader.u16(mut r: Reader, d: [u8]) -> u16 fails { Malformed } {
+    let at = r.take(2)?
+    std.bytes.load_u16_be(d, at)
+}
+
+fn Reader.u64(mut r: Reader, d: [u8]) -> u64 fails { Malformed } {
+    let at = r.take(8)?
+    std.bytes.load_u64_be(d, at)
+}
+
+/// Строка I2P: байт длины и UTF-8.
+fn Reader.text(mut r: Reader, d: [u8]) -> str fails { Malformed } {
+    let size = r.byte(d)?.to_u64()
+    let at = r.take(size)?
+    std.text.from_utf8_slice(d[at..at + size]) catch { std.Malformed { .. } => fail Malformed { at } }
+}
+
+fn Reader.expect(mut r: Reader, d: [u8], want: u8) fails { Malformed } {
+    let at = r.at
+    if r.byte(d)? != want { fail Malformed { at } }
+}
+
+/// Mapping: размер в байтах, затем записи `ключ=значение;`.
+fn Reader.mapping(mut r: Reader, d: [u8]) -> Vec<Property> fails { Malformed } {
+    let size = r.u16(d)?.to_u64()
+    let from = r.take(size)?
+    let inner = Reader { at: from, end: from + size }
+    let out: Vec<Property> = []
+    while inner.at < inner.end {
+        let key = inner.text(d)?
+        inner.expect(d, '=')?
+        let value = inner.text(d)?
+        inner.expect(d, ';')?
+        out.push(Property { key, value })
+    }
+    out
+}
+
+/// Читает сертификат RouterIdentity и возвращает типы ключей: подписи и шифрования.
+fn Reader.key_types(mut r: Reader, d: [u8]) -> (u16, u16) fails { Malformed } {
+    let at = r.at
+    let kind = r.byte(d)?
+    let size = r.u16(d)?.to_u64()
+    let body = r.take(size)?
+    if kind == CERT_NULL && size == 0 { return (SIG_DSA_SHA1, CRYPTO_ELGAMAL) }
+    if kind != CERT_KEY || size < 4 { fail Malformed { at } }
+    (std.bytes.load_u16_be(d, body), std.bytes.load_u16_be(d, body + 2))
+}
+
+pub fn parse_router_info(d: [u8]) -> RouterInfo fails { Malformed } {
+    let r = Reader { at: 0, end: d.len }
+    r.take(KEYS_LEN)?
+    let (sig_type, crypto_type) = r.key_types(d)?
+    let hash = std.crypto.sha256(d[0..r.at])
+    // Ключ X25519 прижат к левому краю поля ключа шифрования.
+    let encryption_key: Option<[u8; 32]> = if crypto_type == CRYPTO_X25519 { .Some(bytes_32(d, 0)) } else { .None }
+    let published_ms = r.u64(d)?
+
+    let addresses: Vec<RouterAddress> = []
+    for _ in 0..r.byte(d)?.to_u64() {
+        let cost = r.byte(d)?
+        // Срок годности адреса: не используется, в сети всегда ноль.
+        r.take(8)?
+        let transport = r.text(d)?
+        let options = r.mapping(d)?
+        addresses.push(RouterAddress { cost, transport, options })
+    }
+    // Список соседей: устарел, но место в формате занимает.
+    let peers = r.byte(d)?.to_u64()
+    r.take(peers * 32)?
+    let options = r.mapping(d)?
+
+    let signature = if sig_type == SIG_ED25519 {
+        let signed = r.at
+        r.take(64)?
+        if r.at != r.end { fail Malformed { at: r.at } }
+        // Ключ Ed25519 прижат к правому краю поля ключа подписи.
+        let key: [u8; 32] = [0; 32]
+        for i in 0..32 { key[i] = d[KEYS_LEN - 32 + i] }
+        match std.crypto.ed25519_verify_bytes(key, d[0..signed], d[signed..r.end]) {
+            .Valid => Signature.Valid
+            .Invalid => Signature.Invalid
+        }
+    } else { Signature.Unsupported(sig_type) }
+
+    RouterInfo { hash, encryption_key, published_ms, addresses, options, signature }
+}
+
+/// Значение настройки или `.None`.
+pub fn property(list: [Property], key: str) -> Option<str> {
+    for p in list { if p.key == key { return .Some(p.value.clone()) } }
+    .None
+}
+
+/// Base64 в алфавите I2P: `-` и `~` вместо `+` и `/`.
+pub fn i2p_base64(d: [u8]) -> str {
+    std.enc.base64_str(d, .Standard).replace("+", "-").replace("/", "~")
+}

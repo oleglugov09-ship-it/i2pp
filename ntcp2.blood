@@ -1,0 +1,251 @@
+/// NTCP2 со стороны того, кто звонит: рукопожатие Noise XK и кадры после него. Только байты, без сети и часов.
+/// Формат: https://i2p.net/en/docs/specs/ntcp2/
+///
+/// Алиса (мы) -> Боб: SessionRequest   — эфемерный ключ и настройки.
+/// Боб -> Алиса:      SessionCreated   — его эфемерный ключ; Боб доказал, что владеет ключом из своей визитки.
+/// Алиса -> Боб:      SessionConfirmed — наш постоянный ключ и наша визитка.
+namespace i2pp
+
+/// Почему рукопожатие или кадр не приняты.
+@derive(Copy, Eq)
+pub enum Ntcp2Error {
+    /// Не сошёлся код подлинности: чужой ключ или испорченные данные.
+    NotAuthentic
+    /// Вырожденный публичный ключ: общий секрет был бы нулевым.
+    WeakKey
+    /// Длина не из спецификации.
+    BadLength
+    /// Часы собеседника расходятся с нашими больше чем на минуту.
+    ClockSkew
+}
+
+/// Что надо знать о Бобе из его визитки.
+pub struct Ntcp2Peer { pub hash: [u8; 32], pub static_key: [u8; 32], pub iv: [u8; 16], pub net_id: u8 }
+
+pub const CREATED_LEN: u64 = 64
+priv const TAG: u64 = 16
+priv const MAX_SKEW_S: u64 = 60
+priv const MAX_PADDING: u64 = 848
+
+fn sha256_2(a: [u8], b: [u8]) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    h.update(a)
+    h.update(b)
+    h.finish()
+}
+
+fn hmac(key: [u8], a: [u8], b: [u8]) -> [u8; 32] {
+    let m = std.crypto.HmacSha256.new(key)
+    m.update(a)
+    m.update(b)
+    m.finish()
+}
+
+/// HKDF с двумя выходами, как в Noise; `info` разделяет ключи разного назначения.
+fn hkdf_2(key: [u8; 32], input: [u8], info: [u8]) -> ([u8; 32], [u8; 32]) {
+    let t = hmac(key, input, b"")
+    let first = hmac(t, info, b"\x01")
+    let m = std.crypto.HmacSha256.new(t)
+    m.update(first)
+    m.update(info)
+    m.update(b"\x02")
+    (first, m.finish())
+}
+
+fn nonce_of(n: u64) -> [u8; 12] {
+    let out: [u8; 12] = [0; 12]
+    std.bytes.store_u64_le_slice(mut out, 4, n)
+    out
+}
+
+/// Состояние Noise: `h` — отпечаток всего сказанного, `ck` — накопленный секрет, `k` — ключ текущего сообщения.
+struct Noise { h: [u8; 32], ck: [u8; 32], k: [u8; 32] }
+
+fn Noise.new(remote_static: [u8; 32]) -> Noise {
+    let name = std.crypto.sha256("Noise_XKaesobfse+hs2+hs3_25519_ChaChaPoly_SHA256")
+    Noise { h: sha256_2(std.crypto.sha256(name), remote_static), ck: name, k: [0; 32] }
+}
+
+/// Noise N для записи о туннеле: одно сообщение, отправитель безымянный. Имя короче 32 байт и дополняется нулём.
+fn Noise.for_record(remote_static: [u8; 32]) -> Noise {
+    let name: [u8; 32] = [0; 32]
+    let text = "Noise_N_25519_ChaChaPoly_SHA256"
+    for i in 0..text.len() { name[i] = text.byte(i) }
+    Noise { h: sha256_2(std.crypto.sha256(name), remote_static), ck: name, k: [0; 32] }
+}
+
+fn Noise.mix_hash(mut n: Noise, data: [u8]) { n.h = sha256_2(n.h, data) }
+
+fn Noise.mix_key(mut n: Noise, secret: [u8; 32], public: [u8; 32]) fails { Ntcp2Error } {
+    let shared = std.crypto.x25519_shared(secret, public) catch { std.crypto.X25519Error.LowOrderPoint => fail .WeakKey }
+    let (ck, k) = hkdf_2(n.ck, shared, b"")
+    n.ck = ck
+    n.k = k
+}
+
+/// Дописывает зашифрованное `plain` в `out`.
+fn Noise.seal(mut n: Noise, nonce: u64, plain: [u8], mut out: std.bytes.Bytes) fails { Ntcp2Error } {
+    let from = out.len()
+    aead_seal(n.k, nonce, n.h, plain, mut out)?
+    n.mix_hash(out.view_range(from, out.len()))
+}
+
+fn aead_seal(key: [u8; 32], nonce: u64, aad: [u8], plain: [u8], mut out: std.bytes.Bytes) fails { Ntcp2Error } {
+    std.crypto.chacha20_poly1305_seal(key, nonce_of(nonce), aad, plain, mut out) catch { std.crypto.AeadSealError.InputTooLong => fail .BadLength }
+}
+
+fn aead_open(key: [u8; 32], nonce: u64, aad: [u8], sealed: [u8]) -> std.bytes.Bytes fails { Ntcp2Error } {
+    let out = std.bytes.Bytes.new()
+    std.crypto.chacha20_poly1305_open(key, nonce_of(nonce), aad, sealed, mut out) catch { std.crypto.AeadOpenError.BadTag => fail .NotAuthentic, std.crypto.AeadOpenError.InputTooLong => fail .BadLength }
+    out
+}
+
+pub struct Ntcp2Handshake {
+    noise: Noise
+    ephemeral: [u8; 32]
+    static_key: [u8; 32]
+    remote_ephemeral: [u8; 32]
+    peer: Ntcp2Peer
+    /// Цепочка CBC общая на два сообщения.
+    aes_iv: [u8; 16]
+    /// Кадр с нашей визиткой: его длину обещаем уже в первом сообщении.
+    confirm: std.bytes.Bytes
+}
+
+/// Начинает рукопожатие и дописывает SessionRequest в `out`. `ephemeral` — свежие случайные байты, только на один раз.
+pub fn Ntcp2Handshake.start(
+    move peer: Ntcp2Peer,
+    router: LocalRouter,
+    ephemeral: [u8; 32],
+    padding: [u8],
+    now_s: u64,
+    mut out: std.bytes.Bytes,
+) -> Ntcp2Handshake fails { Ntcp2Error } {
+    if padding.len > MAX_PADDING { fail .BadLength }
+    let confirm = std.bytes.Bytes.new()
+    // Блок 2 — RouterInfo; байт флагов 0: не просим рассылать визитку дальше.
+    confirm.push_byte(2)
+    confirm.push_u16_be((router.info.len() + 1).to_u16())
+    confirm.push_byte(0)
+    confirm.push_bytes(router.info)
+
+    let public = std.crypto.x25519_public(ephemeral)
+    let noise = Noise.new(peer.static_key)
+    noise.mix_hash(public)
+    noise.mix_key(ephemeral, peer.static_key)?
+
+    let aes_iv = peer.iv
+    let hidden = public
+    Aes256.new(peer.hash).cbc_encrypt(mut aes_iv, mut hidden)
+    out.push_bytes(hidden)
+
+    let options = std.bytes.Bytes.new()
+    options.push_byte(peer.net_id)
+    options.push_byte(2)
+    options.push_u16_be(padding.len.to_u16())
+    options.push_u16_be((confirm.len() + TAG).to_u16())
+    options.push_u16_be(0)
+    options.push_u32_be(now_s.to_u32())
+    options.push_u32_be(0)
+    noise.seal(0, options, mut out)?
+    if padding.len > 0 {
+        out.push_bytes(padding)
+        noise.mix_hash(padding)
+    }
+    Ntcp2Handshake {
+        noise, ephemeral, static_key: router.static_key, remote_ephemeral: [0; 32], peer, aes_iv, confirm: move confirm,
+    }
+}
+
+/// Принимает первые [[CREATED_LEN]] байт SessionCreated. Возвращает, сколько байт заполнения придёт следом.
+pub fn Ntcp2Handshake.created(mut hs: Ntcp2Handshake, d: [u8], now_s: u64) -> u64 fails { Ntcp2Error } {
+    if d.len != CREATED_LEN { fail .BadLength }
+    let public = bytes_32(d, 0)
+    Aes256.new(hs.peer.hash).cbc_decrypt(mut hs.aes_iv, mut public)
+    hs.remote_ephemeral = public
+    hs.noise.mix_hash(public)
+    hs.noise.mix_key(hs.ephemeral, public)?
+    let options = aead_open(hs.noise.k, 0, hs.noise.h, d[32..64])?
+    hs.noise.mix_hash(d[32..64])
+    let padding = std.bytes.load_u16_be(options, 2).to_u64()
+    if padding > MAX_PADDING { fail .BadLength }
+    let theirs = std.bytes.load_u32_be(options, 8).to_u64()
+    let skew = if theirs > now_s { theirs - now_s } else { now_s - theirs }
+    if skew > MAX_SKEW_S { fail .ClockSkew }
+    padding
+}
+
+/// Учитывает заполнение SessionCreated, дописывает SessionConfirmed в `out` и открывает сеанс.
+pub fn Ntcp2Handshake.confirm(mut hs: Ntcp2Handshake, padding: [u8], mut out: std.bytes.Bytes) -> Ntcp2Session fails { Ntcp2Error } {
+    if padding.len > 0 { hs.noise.mix_hash(padding) }
+    hs.noise.seal(1, std.crypto.x25519_public(hs.static_key), mut out)?
+    hs.noise.mix_key(hs.static_key, hs.remote_ephemeral)?
+    hs.noise.seal(0, hs.confirm, mut out)?
+
+    let (key_ab, key_ba) = hkdf_2(hs.noise.ck, b"", b"")
+    let ask = hmac(hmac(hs.noise.ck, b"", b""), b"ask", b"\x01")
+    let sip = hmac(hmac(ask, hs.noise.h, b"siphash"), b"\x01", b"")
+    let (sip_ab, sip_ba) = hkdf_2(sip, b"", b"")
+    Ntcp2Session { send: Direction.new(key_ab, sip_ab), receive: Direction.new(key_ba, sip_ba) }
+}
+
+/// Одно направление сеанса: шифр кадров и маска для их длин.
+@derive(Copy)
+struct Direction { key: [u8; 32], nonce: u64, k0: u64, k1: u64, mask: u64 }
+
+fn Direction.new(key: [u8; 32], sip: [u8; 32]) -> Direction {
+    Direction {
+        key, nonce: 0, k0: std.bytes.load_u64_le(sip, 0), k1: std.bytes.load_u64_le(sip, 8), mask: std.bytes.load_u64_le(sip, 16),
+    }
+}
+
+/// Маска длины следующего кадра. Вызывать ровно раз на кадр.
+/// Это число, а не пара байт: сначала XOR с длиной, потом big-endian. Побайтный XOR перепутал бы половины.
+fn Direction.next_mask(mut d: Direction) -> u16 {
+    let old: [u8; 8] = [0; 8]
+    std.bytes.store_u64_le_slice(mut old, 0, d.mask)
+    d.mask = std.crypto.siphash24(d.k0, d.k1, old)
+    (d.mask & 0xffff).to_u16()
+}
+
+pub struct Ntcp2Session { send: Direction, receive: Direction }
+
+/// Дописывает в `out` кадр с готовыми блоками.
+pub fn Ntcp2Session.seal_frame(mut s: Ntcp2Session, blocks: [u8], mut out: std.bytes.Bytes) fails { Ntcp2Error } {
+    let size = blocks.len + TAG
+    if size > 65535 { fail .BadLength }
+    out.push_u16_be(size.to_u16() ^ s.send.next_mask())
+    aead_seal(s.send.key, s.send.nonce, b"", blocks, mut out)?
+    s.send.nonce += 1
+}
+
+/// Открывает два байта длины и возвращает размер кадра следом за ними. Вызывать ровно раз на кадр.
+pub fn Ntcp2Session.frame_len(mut s: Ntcp2Session, hidden: [u8]) -> u64 fails { Ntcp2Error } {
+    if hidden.len != 2 { fail .BadLength }
+    let size = (std.bytes.load_u16_be(hidden, 0) ^ s.receive.next_mask()).to_u64()
+    if size < TAG { fail .BadLength }
+    size
+}
+
+/// Расшифровывает кадр и возвращает его блоки.
+pub fn Ntcp2Session.open_frame(mut s: Ntcp2Session, sealed: [u8]) -> std.bytes.Bytes fails { Ntcp2Error } {
+    let out = aead_open(s.receive.key, s.receive.nonce, b"", sealed)?
+    s.receive.nonce += 1
+    out
+}
+
+/// Блок внутри кадра: тип и границы данных `d[from..to]`.
+@derive(Copy)
+pub struct Block { pub kind: u8, pub from: u64, pub to: u64 }
+
+pub fn parse_blocks(d: [u8]) -> Vec<Block> fails { Malformed } {
+    let r = Reader { at: 0, end: d.len }
+    let out: Vec<Block> = []
+    while r.at < r.end {
+        let kind = r.byte(d)?
+        let size = r.u16(d)?.to_u64()
+        let from = r.take(size)?
+        out.push(Block { kind, from, to: from + size })
+    }
+    out
+}
