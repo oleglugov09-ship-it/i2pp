@@ -356,6 +356,8 @@ fn Node.pump(mut n: Node, i: u64, now: u64) -> bool needs { std.sys.Net, std.sys
             n.flows[i].route += 1
             n.flows[i].route_ms = now
         }
+        // Второй раз подряд без ответа: возможно, сайт переехал в другие туннели, а сказать нам об этом не смог.
+        if timeouts > n.flows[i].seen_timeouts && timeouts >= 2 && n.flows[i].browser { n.want(n.flows[i].site, true, now) }
         n.flows[i].seen_timeouts = timeouts
         n.flows[i].seen_repeats = repeats
         let done = n.flows[i].stream.remote_closed || n.flows[i].stream.ended is .Some(_)
