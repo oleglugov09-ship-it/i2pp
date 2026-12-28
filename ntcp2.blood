@@ -59,6 +59,7 @@ fn nonce_of(n: u64) -> [u8; 12] {
 }
 
 /// Состояние Noise: `h` — отпечаток всего сказанного, `ck` — накопленный секрет, `k` — ключ текущего сообщения.
+@derive(Copy)
 struct Noise { h: [u8; 32], ck: [u8; 32], k: [u8; 32] }
 
 fn Noise.new(remote_static: [u8; 32]) -> Noise {

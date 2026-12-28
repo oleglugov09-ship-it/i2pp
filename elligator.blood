@@ -1,0 +1,160 @@
+/// Elligator2: прячет публичный ключ X25519 так, что он неотличим от случайных байт.
+/// Иначе первое сообщение сеанса узнавалось бы по ключу: не всякие 32 байта — точка кривой.
+/// Формат: https://i2p.net/en/docs/specs/ecies/
+///
+/// Работает не со всяким ключом, примерно с каждым вторым, поэтому ключи подбираются.
+namespace i2pp
+
+/// Числа по модулю p = 2^255 - 19: четыре слова, младшее первым. Между действиями число может быть и больше p.
+priv const CURVE_A: [u64; 4] = [486662, 0, 0, 0]
+
+@overflow(wrap)
+fn field_add(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let (r0, c) = std.u64.add_carry(a[0], b[0], 0)
+    let (r1, c) = std.u64.add_carry(a[1], b[1], c)
+    let (r2, c) = std.u64.add_carry(a[2], b[2], c)
+    let (r3, c) = std.u64.add_carry(a[3], b[3], c)
+    field_fold([r0, r1, r2, r3], c)
+}
+
+/// Добавляет `top` * 2^256, то есть `top` * 38 по модулю p.
+@overflow(wrap)
+fn field_fold(a: [u64; 4], top: u64) -> [u64; 4] {
+    let (r0, c) = std.u64.add_carry(a[0], top * 38, 0)
+    let (r1, c) = std.u64.add_carry(a[1], 0, c)
+    let (r2, c) = std.u64.add_carry(a[2], 0, c)
+    let (r3, c) = std.u64.add_carry(a[3], 0, c)
+    // После второго переноса r0 мал, и третий невозможен.
+    [r0 + c * 38, r1, r2, r3]
+}
+
+@overflow(wrap)
+fn field_mul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let t: [u64; 8] = [0; 8]
+    for i in 0..4 {
+        let carry: u64 = 0
+        for j in 0..4 {
+            let p = a[i].mul_wide(b[j])
+            let (lo, c) = std.u64.add_carry(p.lo, t[i + j], 0)
+            let (lo, c2) = std.u64.add_carry(lo, carry, 0)
+            t[i + j] = lo
+            carry = p.hi + c + c2
+        }
+        t[i + 4] = carry
+    }
+    let r: [u64; 4] = [0; 4]
+    let carry: u64 = 0
+    for i in 0..4 {
+        let p = t[i + 4].mul_wide(38)
+        let (lo, c) = std.u64.add_carry(p.lo, t[i], 0)
+        let (lo, c2) = std.u64.add_carry(lo, carry, 0)
+        r[i] = lo
+        carry = p.hi + c + c2
+    }
+    field_fold(r, carry)
+}
+
+/// Приводит к единственной записи, меньше p.
+@overflow(wrap)
+fn field_reduce(a: [u64; 4]) -> [u64; 4] {
+    let r = a
+    for _ in 0..3 {
+        // r + 19 не меньше 2^255 ровно тогда, когда r не меньше p.
+        let (s0, c) = std.u64.add_carry(r[0], 19, 0)
+        let (s1, c) = std.u64.add_carry(r[1], 0, c)
+        let (s2, c) = std.u64.add_carry(r[2], 0, c)
+        let (s3, c) = std.u64.add_carry(r[3], 0, c)
+        if c == 0 && s3 >> 63 == 0 { break }
+        // Вычесть p — всё равно что прибавить 19 и вычесть 2^255.
+        r = [s0, s1, s2, s3 ^ 0x8000_0000_0000_0000]
+    }
+    r
+}
+
+@overflow(wrap)
+fn field_neg(a: [u64; 4]) -> [u64; 4] {
+    let r = field_reduce(a)
+    // p - r: r уже меньше p, заём не выйдет за старшее слово.
+    let (s0, c) = std.u64.add_carry(0xffff_ffff_ffff_ffed, ~r[0], 1)
+    let (s1, c) = std.u64.add_carry(0xffff_ffff_ffff_ffff, ~r[1], c)
+    let (s2, c) = std.u64.add_carry(0xffff_ffff_ffff_ffff, ~r[2], c)
+    let (s3, _) = std.u64.add_carry(0x7fff_ffff_ffff_ffff, ~r[3], c)
+    [s0, s1, s2, s3]
+}
+
+fn field_eq(a: [u64; 4], b: [u64; 4]) -> bool {
+    let x = field_reduce(a)
+    let y = field_reduce(b)
+    x[0] == y[0] && x[1] == y[1] && x[2] == y[2] && x[3] == y[3]
+}
+
+/// Степень с показателем, у которого все слова, кроме крайних, состоят из единиц.
+fn field_pow(a: [u64; 4], low: u64, high: u64) -> [u64; 4] {
+    let r: [u64; 4] = [1, 0, 0, 0]
+    let all: u64 = std.u64.MAX
+    for word in [high, all, all, low] {
+        for i in 0..64 {
+            r = field_mul(r, r)
+            if (word >> (63 - i)) & 1 == 1 { r = field_mul(r, a) }
+        }
+    }
+    r
+}
+
+/// Обратное число, a^(p-2). У нуля получается ноль.
+fn field_invert(a: [u64; 4]) -> [u64; 4] { field_pow(a, 0xffff_ffff_ffff_ffeb, 0x7fff_ffff_ffff_ffff) }
+
+/// Квадратный корень, меньший из двух; `.None`, если его нет.
+fn field_sqrt(a: [u64; 4]) -> Option<[u64; 4]> {
+    // a^((p+3)/8); если не он, то он же, умноженный на корень из -1.
+    let r = field_pow(a, 0xffff_ffff_ffff_fffe, 0x0fff_ffff_ffff_ffff)
+    if !field_eq(field_mul(r, r), a) {
+        r = field_mul(r, field_pow([2, 0, 0, 0], 0xffff_ffff_ffff_fffb, 0x1fff_ffff_ffff_ffff))
+        if !field_eq(field_mul(r, r), a) { return .None }
+    }
+    let r = field_reduce(r)
+    if is_upper_half(r) { .Some(field_neg(r)) } else { .Some(r) }
+}
+
+/// Больше ли приведённое число, чем (p-1)/2 = 2^254 - 10.
+fn is_upper_half(r: [u64; 4]) -> bool {
+    let all: u64 = std.u64.MAX
+    r[3] > 0x3fff_ffff_ffff_ffff
+        || (r[3] == 0x3fff_ffff_ffff_ffff && r[2] == all && r[1] == all && r[0] > 0xffff_ffff_ffff_fff6)
+}
+
+fn field_read(d: [u8; 32]) -> [u64; 4] {
+    [std.bytes.load_u64_le(d, 0), std.bytes.load_u64_le(d, 8), std.bytes.load_u64_le(d, 16), std.bytes.load_u64_le(d, 24)]
+}
+
+fn field_write(a: [u64; 4]) -> [u8; 32] {
+    let r = field_reduce(a)
+    let out: [u8; 32] = [0; 32]
+    for i in 0..4 { std.bytes.store_u64_le_slice(mut out, i * 8, r[i]) }
+    out
+}
+
+/// Прячет ключ `public`. `noise` — случайный байт: он выбирает одну из двух записей и два лишних старших бита.
+pub fn elligator_encode(public: [u8; 32], noise: u8) -> Option<[u8; 32]> {
+    let x = field_read(public)
+    let minus = field_neg(field_add(x, CURVE_A))
+    let (top, bottom) = if noise & 1 == 0 { (x, minus) } else { (minus, x) }
+    let .Some(r) = field_sqrt(field_mul(top, field_invert(field_add(bottom, bottom)))) else { return .None }
+    let out = field_write(r)
+    out[31] = out[31] | (noise & 0xc0)
+    .Some(out)
+}
+
+/// Возвращает ключ, спрятанный в `hidden`. Подходят любые байты, кроме горстки у самой границы.
+pub fn elligator_decode(hidden: [u8; 32]) -> Option<[u8; 32]> {
+    let bytes = hidden
+    bytes[31] = bytes[31] & 0x3f
+    let r = field_read(bytes)
+    if is_upper_half(r) { return .None }
+    let square = field_mul(r, r)
+    // v = -A / (1 + 2r²)
+    let v = field_mul(field_neg(CURVE_A), field_invert(field_add(field_add(square, square), [1, 0, 0, 0])))
+    // Если v не на кривой, то на ней -v - A.
+    let t = field_add(field_mul(field_mul(v, v), field_add(v, CURVE_A)), v)
+    .Some(field_write(if field_sqrt(t) is .Some(_) { v } else { field_neg(field_add(v, CURVE_A)) }))
+}

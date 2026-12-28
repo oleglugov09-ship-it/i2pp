@@ -1,0 +1,113 @@
+namespace i2pp
+
+priv fn someone(n: u8) -> Destination {
+    let seed: [u8; 416] = [n; 416]
+    Destination.new(seed)
+}
+
+priv fn note(text: str) -> Option<Clove> {
+    let body = std.bytes.Bytes.new()
+    body.push_str(text)
+    .Some(Clove { kind: I2NP_DATA, id: 1, body: move body })
+}
+
+/// Тексты из открытого конверта; LeaseSet считаем отдельно.
+priv fn texts(o: Option<Opened>, mut lease_sets: u64) -> Vec<str> fails { std.Malformed } {
+    let list: Vec<str> = []
+    let .Some(got) = o else { return ["?"] }
+    for c in got.cloves {
+        if c.kind == DATABASE_STORE { lease_sets += 1 } else { list.push(c.body.to_str()?) }
+    }
+    list
+}
+
+test "a conversation survives loss, disorder, repeats and many key changes" {
+    provide { std.sys.Host } {
+        let alice_is = someone(1)
+        let bob_is = someone(2)
+        let to_alice = std.crypto.x25519_public(alice_is.secret)
+        let to_bob = std.crypto.x25519_public(bob_is.secret)
+        let alice = Garlic.new(alice_is)
+        let bob = Garlic.new(bob_is)
+        alice.set_lease_set(std.bytes.Bytes.new())
+        let now: u64 = 1_800_000_000_000
+        let stores: u64 = 0
+
+        // Пока ответа нет, каждое письмо — самостоятельное NS.
+        let one = alice.seal(to_bob, note("one"), now)?
+        let two = alice.seal(to_bob, note("two"), now)?
+        assert texts(bob.open(two, now)?, mut stores)? == ["two"]
+        assert bob.open(two, now)? is .None
+        assert texts(bob.open(one, now)?, mut stores)? == ["one"]
+        assert stores == 2
+        // Два ответа, приходят в обратном порядке.
+        let r1 = bob.seal(to_alice, note("r1"), now)?
+        let r2 = bob.seal(to_alice, note("r2"), now)?
+        assert texts(alice.open(r2, now)?, mut stores)? == ["r2"]
+        assert texts(alice.open(r1, now)?, mut stores)? == ["r1"]
+        assert texts(bob.open(alice.seal(to_bob, note("es"), now)?, now)?, mut stores)? == ["es"]
+        assert bob.sessions[0].send is .Some(_) && bob.sessions[0].invited is .None
+
+        // Алиса шлёт много: ключ должен смениться несколько раз. Каждое седьмое письмо теряется, соседние меняются местами.
+        let held: Option<std.bytes.Bytes> = .None
+        let lost: u64 = 0
+        let arrived: u64 = 0
+        for n in 0..30_000 {
+            now += 5
+            let m = alice.seal(to_bob, note("n$n"), now)?
+            if n % 7 == 3 { lost += 1 } else if n % 5 == 1 && held is .None { held = .Some(move m) } else {
+                assert texts(bob.open(m, now)?, mut stores)? == ["n$n"]
+                assert bob.open(m, now)? is .None
+                arrived += 1
+                if held is .Some(h) {
+                    assert bob.open(h, now)? is .Some(_)
+                    arrived += 1
+                    held = .None
+                }
+            }
+            if n % 50 == 0 { assert texts(alice.open(bob.seal(to_alice, note("ok"), now)?, now)?, mut stores)? == ["ok"] }
+            if n % 1000 == 0 { alice.tick(now); bob.tick(now) }
+        }
+        assert arrived + lost + (if held is .Some(_) { 1 } else { 0 }) == 30_000
+        let .Some(send) = alice.sessions[0].send else { fail std.Malformed { at: 1 } }
+        assert send.id >= 6
+        assert alice.sessions[0].confirmed == 1
+        // Память ограничена, хотя писем тридцать тысяч.
+        assert bob.waiting.len() < 6000 && bob.sessions.len() == 1
+
+        // Боб всё забыл: Алиса замечает молчание и начинает заново.
+        let new_bob = Garlic.new(bob_is)
+        now += 1000
+        assert new_bob.open(alice.seal(to_bob, note("lost"), now)?, now)? is .None
+        now += SILENCE_MS + 1
+        assert texts(new_bob.open(alice.seal(to_bob, note("back"), now)?, now)?, mut stores)? == ["back"]
+        assert texts(alice.open(new_bob.seal(to_alice, note("yes"), now)?, now)?, mut stores)? == ["yes"]
+        assert texts(new_bob.open(alice.seal(to_bob, note("fine"), now)?, now)?, mut stores)? == ["fine"]
+        // И через десять минут тишины не остаётся ничего.
+        now += IDLE_MS
+        alice.tick(now)
+        assert alice.sessions.is_empty() && alice.waiting.is_empty()
+    }
+}
+
+test "an expected single message opens once and an old greeting is refused" {
+    provide { std.sys.Host } {
+        let key: [u8; 32] = [9; 32]
+        let g = Garlic.new(someone(1))
+        g.expect(key, 77, 5000)
+        let plain = std.bytes.Bytes.new()
+        put_clove(I2NP_DATA, 3, 0, b"reply", mut plain)
+        let m = std.bytes.Bytes.new()
+        m.push_u32_be((plain.len() + 24).to_u32())
+        Ticket { index: 0, tag: 77, key }.seal(plain, mut m)?
+        let stores: u64 = 0
+        assert texts(g.open(m, 1000)?, mut stores)? == ["reply"]
+        assert g.open(m, 1000)? is .None
+
+        let bob = someone(2)
+        let old = g.seal(std.crypto.x25519_public(bob.secret), note("old"), 1_000_000)?
+        let there = Garlic.new(bob)
+        assert there.open(old, 1_000_000 + MAX_NS_AGE_S * 1000)? is .None
+        assert there.open(old, 1_000_000)? is .Some(_)
+    }
+}

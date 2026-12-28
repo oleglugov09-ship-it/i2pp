@@ -1,0 +1,143 @@
+/// LeaseSet2: где искать получателя. В нём ключ для шифрования и входные туннели, но не адреса роутеров получателя.
+/// Формат: https://i2p.net/en/docs/specs/common-structures/#leaseset2
+namespace i2pp
+
+/// Вход в туннель получателя: шлюз, номер туннеля у него и срок.
+@derive(Copy)
+pub struct Lease { pub gateway: [u8; 32], pub tunnel: u32, pub ends_s: u64 }
+
+/// Чужой LeaseSet с проверенной подписью.
+pub struct LeaseSet {
+    /// SHA-256 от Destination: имя получателя, оно же адрес `.b32.i2p`.
+    pub hash: [u8; 32]
+    pub key: [u8; 32]
+    pub leases: Vec<Lease>
+    pub published_s: u64
+    pub expires_s: u64
+}
+
+/// Наш получатель: его ключи и имя.
+pub struct Destination {
+    signing: [u8; 32]
+    /// Секретный ключ X25519, которым открываются сеансы.
+    secret: [u8; 32]
+    pub identity: std.bytes.Bytes
+    pub hash: [u8; 32]
+}
+
+pub const DESTINATION_SEED: u64 = 416
+/// Вид записи в DatabaseStore; он же первый байт под подписью.
+pub const STORE_LEASE_SET_2: u8 = 3
+pub const MAX_LEASES: u64 = 16
+/// Так же считает i2pd: больше у него не поместится в буфер.
+priv const MAX_LEASE_SET: u64 = 4096
+priv const FLAG_OFFLINE_KEYS: u16 = 1
+/// Ed25519 с другим способом получения ключа; проверяется так же.
+priv const SIG_REDDSA: u16 = 11
+/// Чужие часы могут спешить, но не больше.
+priv const MAX_AHEAD_S: u64 = 120
+
+/// Делает получателя из случайных байт. Из тех же байт всегда выходит тот же получатель.
+pub fn Destination.new(seed: [u8]) -> Destination requires seed.len == DESTINATION_SEED {
+    let signing = bytes_32(seed, 0)
+    let b = std.bytes.Bytes.new()
+    // Поле ключа шифрования давно не используется: ключ лежит в LeaseSet.
+    b.push_bytes(seed[64..416])
+    b.push_bytes(std.crypto.ed25519_public(signing))
+    b.push_byte(CERT_KEY)
+    b.push_u16_be(4)
+    b.push_u16_be(SIG_ED25519)
+    b.push_u16_be(CRYPTO_ELGAMAL)
+    Destination { signing, secret: bytes_32(seed, 32), hash: std.crypto.sha256(b), identity: move b }
+}
+
+pub fn Destination.sign(d: Destination, message: [u8]) -> [u8; 64] { std.crypto.ed25519_sign_bytes(d.signing, message) }
+
+/// Подписанный LeaseSet с нашими входами. Срок у него — срок последнего из них.
+pub fn Destination.lease_set(d: Destination, leases: [Lease], now_s: u64) -> std.bytes.Bytes requires leases.len <= MAX_LEASES {
+    let ends: u64 = now_s
+    for l in leases { ends = std.num.max(ends, l.ends_s) }
+    let b = std.bytes.Bytes.new()
+    b.push_byte(STORE_LEASE_SET_2)
+    b.push_bytes(d.identity)
+    b.push_u32_be(now_s.to_u32())
+    b.push_u16_be(std.num.min(ends - now_s, 65535).to_u16())
+    // Ни флагов, ни настроек, один ключ.
+    b.push_u32_be(0)
+    b.push_byte(1)
+    b.push_u16_be(CRYPTO_X25519)
+    b.push_u16_be(32)
+    b.push_bytes(std.crypto.x25519_public(d.secret))
+    b.push_byte(leases.len.to_u8())
+    for l in leases {
+        b.push_bytes(l.gateway)
+        b.push_u32_be(l.tunnel)
+        b.push_u32_be(l.ends_s.to_u32())
+    }
+    let signature = d.sign(b)
+    let out = std.bytes.Bytes.new()
+    // Первый байт подписан, но в сам LeaseSet не входит: он стоит в DatabaseStore отдельно.
+    out.push_bytes(b.view_range(1, b.len()))
+    out.push_bytes(signature)
+    out
+}
+
+/// Публичный ключ подписи и тип подписи из Destination, лежащей с места `r`. Сдвигает `r` за неё.
+fn Reader.identity(mut r: Reader, d: [u8]) -> ([u8; 32], u16) fails { Malformed } {
+    let from = r.take(KEYS_LEN)?
+    let (kind, _) = r.key_types(d)?
+    (bytes_32(d, from + KEYS_LEN - 32), kind)
+}
+
+/// Читает LeaseSet2 вида 3. Просроченный, неподписанный или без ключа X25519 — ошибка.
+pub fn parse_lease_set(d: [u8], now_s: u64) -> LeaseSet fails { Malformed } {
+    if d.len > MAX_LEASE_SET { fail Malformed { at: MAX_LEASE_SET } }
+    let r = Reader { at: 0, end: d.len }
+    let (signer, kind) = r.identity(d)?
+    let hash = std.crypto.sha256(d[0..r.at])
+    if kind != SIG_ED25519 && kind != SIG_REDDSA { fail Malformed { at: r.at } }
+    let times = r.at
+    let published_s = std.bytes.load_u32_be(d, r.take(4)?).to_u64()
+    let expires_s = published_s + r.u16(d)?.to_u64()
+    if published_s > now_s + MAX_AHEAD_S || expires_s <= now_s { fail Malformed { at: times } }
+    // Временные ключи встречаются у сайтов, прячущих главный ключ от сервера; их мы пока не читаем.
+    if r.u16(d)? & FLAG_OFFLINE_KEYS != 0 { fail Malformed { at: times + 6 } }
+    let properties = r.u16(d)?.to_u64()
+    r.take(properties)?
+    let key: Option<[u8; 32]> = .None
+    for _ in 0..r.byte(d)?.to_u64() {
+        let key_kind = r.u16(d)?
+        let size = r.u16(d)?.to_u64()
+        let at = r.take(size)?
+        if key_kind == CRYPTO_X25519 && size == 32 { key = .Some(bytes_32(d, at)) }
+    }
+    let leases: Vec<Lease> = []
+    let count = r.byte(d)?.to_u64()
+    if count > MAX_LEASES { fail Malformed { at: r.at } }
+    for _ in 0..count {
+        let at = r.take(40)?
+        let ends_s = std.bytes.load_u32_be(d, at + 36).to_u64()
+        leases.push(Lease { gateway: bytes_32(d, at), tunnel: std.bytes.load_u32_be(d, at + 32), ends_s })
+    }
+    let signed = r.at
+    r.take(64)?
+    if r.at != r.end { fail Malformed { at: r.at } }
+    let message = std.bytes.Bytes.new()
+    message.push_byte(STORE_LEASE_SET_2)
+    message.push_bytes(d[0..signed])
+    if std.crypto.ed25519_verify_bytes(signer, message, d[signed..r.end]) is .Invalid { fail Malformed { at: signed } }
+    let .Some(found) = key else { fail Malformed { at: times + 8 } }
+    LeaseSet { hash, key: found, leases, published_s, expires_s }
+}
+
+/// Имя вида `….b32.i2p`.
+pub fn b32_name(hash: [u8; 32]) -> str { "${std.text.ascii_lower_str(std.enc.base32_str(hash, .Standard)).replace("=", "")}.b32.i2p" }
+
+/// Хеш из имени `….b32.i2p`.
+pub fn b32_hash(name: str) -> Option<[u8; 32]> {
+    let low = std.text.ascii_lower_str(name)
+    if low.len() != 60 || !low.ends_with(".b32.i2p") { return .None }
+    let bytes = std.enc.base32_decode_vec(std.text.ascii_upper_str("${low[0..52]}===="), .Standard) ?? []
+    if bytes.len() != 32 { return .None }
+    .Some(bytes_32(bytes, 0))
+}

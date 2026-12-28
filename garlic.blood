@@ -1,0 +1,507 @@
+/// Сеансы сквозного шифрования нашего получателя: кому каким ключом шифровать и чем открывать пришедшее.
+/// Ключи и сами сообщения устроены в [[ratchet]], здесь учёт: метки, смена ключей, подтверждения.
+///
+/// «Чеснок» — потому что в одном конверте лежит несколько сообщений I2NP, «зубчиков».
+namespace i2pp
+
+/// Сообщение I2NP из конверта.
+pub struct Clove { pub kind: u8, pub id: u32, pub body: std.bytes.Bytes }
+
+/// Открытый конверт. `from` — постоянный ключ отправителя, если он назвался и доказал его.
+pub struct Opened { pub from: Option<[u8; 32]>, pub cloves: Vec<Clove> }
+
+/// Что делать с сообщением, у которого такая метка.
+@derive(Copy)
+enum Waiting {
+    /// Одно сообщение, ключ которого мы сами выбрали: ответ на поиск или на просьбу о туннеле.
+    Once(Ticket, u64)
+    /// Ответ NSR на наше NS: сеанс, что помним о NS, срок.
+    Reply(u64, Asked, u64)
+    /// Сообщение сеанса: сеанс и цепочка меток.
+    Data(u64, u64, Ticket)
+}
+
+/// Цепочка меток, по которой пишут нам.
+@derive(Copy)
+struct Receiving {
+    tags: TagSet
+    /// Старшая из пришедших меток плюс один.
+    used: u64
+    /// Когда забыть старую цепочку. У действующей срока нет.
+    until_ms: Option<u64>
+}
+
+/// Наша или чужая половина смены ключей. Стороны меняют ключ по очереди, поэтому он не всегда новый.
+@derive(Copy)
+struct KeyStep { id: u64, fresh: bool, secret: [u8; 32], remote: [u8; 32], pending: bool }
+
+struct Session {
+    id: u64
+    peer: [u8; 32]
+    /// Ключи для отправки; до ответа собеседника их нет.
+    send: Option<TagSet>
+    receiving: Vec<Receiving>
+    /// Собеседник прислал NS, и мы отвечаем NSR, пока он не напишет первое ES.
+    invited: Option<Invited>
+    reply_key: Option<HiddenKey>
+    reply_send: Option<TagSet>
+    next_send: Option<KeyStep>
+    next_receive: Option<KeyStep>
+    /// Метки, получение которых просили подтвердить: цепочка и номер.
+    acks: Vec<(u64, u64)>
+    /// Какой по счёту наш LeaseSet собеседник подтвердил, какой отправлен и под какой меткой, когда.
+    confirmed: u64
+    offered: Option<(u64, u64, u64)>
+    offered_ms: u64
+    received_ms: u64
+    /// С какого времени собеседник молчит в ответ на наши сообщения.
+    silent_ms: Option<u64>
+}
+
+pub struct Garlic {
+    secret: [u8; 32]
+    sessions: Vec<Session>
+    waiting: Map<u64, Waiting>
+    next_id: u64
+    /// Начала недавних NS и время: повтор старого сообщения не должен сбить сеанс.
+    seen: Vec<(u64, u64)>
+    /// Наш LeaseSet и его порядковый номер, с единицы.
+    lease_set: std.bytes.Bytes
+    version: u64
+    hash: [u8; 32]
+}
+
+priv const BLOCK_DATE_TIME: u8 = 0
+priv const BLOCK_TERMINATION: u8 = 4
+priv const BLOCK_NEXT_KEY: u8 = 7
+priv const BLOCK_ACK: u8 = 8
+priv const BLOCK_ACK_REQUEST: u8 = 9
+priv const BLOCK_PADDING: u8 = 254
+
+priv const KEY_PRESENT: u8 = 1
+priv const KEY_REVERSE: u8 = 2
+priv const KEY_WANTED: u8 = 4
+
+/// Сеансов с разными собеседниками; лишний вытесняет давно молчащего.
+priv const MAX_SESSIONS: u64 = 256
+priv const MAX_SEEN: u64 = 1024
+/// Столько ответов NSR ждём на каждое NS.
+priv const REPLY_TAGS: u64 = 8
+/// Столько меток готовим вперёд: больше собеседник подряд не потеряет.
+priv const MAX_AHEAD: u64 = 768
+/// Столько отставших меток помним.
+priv const MAX_BEHIND: u64 = 768
+/// После стольких сообщений меняем ключ.
+priv const STEP_AFTER: u64 = 4096
+priv const REPLY_WAIT_MS: u64 = 60_000
+priv const OLD_TAGS_MS: u64 = 180_000
+/// Собеседник молчит дольше — видимо, забыл сеанс; начинаем новый.
+priv const SILENCE_MS: u64 = 20_000
+priv const IDLE_MS: u64 = 600_000
+priv const LEASE_SET_AGAIN_MS: u64 = 4_000
+/// Насколько старое NS ещё принимаем.
+priv const MAX_NS_AGE_S: u64 = 300
+
+pub fn Garlic.new(d: Destination) -> Garlic {
+    Garlic {
+        secret: d.secret, sessions: [], waiting: Map.new(), next_id: 1, seen: [],
+        lease_set: std.bytes.Bytes.new(), version: 0, hash: d.hash,
+    }
+}
+
+/// Новый LeaseSet: собеседники узнают о нём со следующим сообщением.
+pub fn Garlic.set_lease_set(mut g: Garlic, move lease_set: std.bytes.Bytes) {
+    g.lease_set = lease_set
+    g.version += 1
+}
+
+/// Будем ждать сообщение с этим ключом и меткой.
+pub fn Garlic.expect(mut g: Garlic, key: [u8; 32], tag: u64, until_ms: u64) {
+    g.waiting.insert(tag, .Once(Ticket { index: 0, tag, key }, until_ms))
+}
+
+fn Garlic.find(g: Garlic, id: u64) -> Option<u64> {
+    for i in 0..g.sessions.len() { if g.sessions[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Место сеанса с владельцем ключа `peer`; если его не было, начинает новый.
+fn Garlic.session(mut g: Garlic, peer: [u8; 32], now_ms: u64) -> u64 {
+    for i in 0..g.sessions.len() { if g.sessions[i].peer == peer { return i } }
+    if g.sessions.len() >= MAX_SESSIONS {
+        let oldest: u64 = 0
+        for i in 1..g.sessions.len() { if g.sessions[i].received_ms < g.sessions[oldest].received_ms { oldest = i } }
+        let _: Option<Session> = try g.sessions.remove(oldest)
+    }
+    let id = g.next_id
+    g.next_id += 1
+    g.sessions.push(Session {
+        id, peer, send: .None, receiving: [], invited: .None, reply_key: .None, reply_send: .None, next_send: .None,
+        next_receive: .None, acks: [], confirmed: 0, offered: .None, offered_ms: 0, received_ms: now_ms, silent_ms: .None,
+    })
+    g.sessions.len() - 1
+}
+
+/// Готовит метки цепочки `n` сеанса `i` на [[MAX_AHEAD]] вперёд; у новых цепочек запас меньше.
+fn Garlic.prepare(mut g: Garlic, i: u64, n: u64) {
+    let session = g.sessions[i].id
+    let r = g.sessions[i].receiving[n]
+    let upto = std.num.min(r.used + std.num.min(64 + r.used, MAX_AHEAD), MAX_TAGS)
+    while r.tags.next < upto {
+        let t = r.tags.step()
+        g.waiting.insert(t.tag, .Data(session, r.tags.id, t))
+    }
+    g.sessions[i].receiving[n] = r
+}
+
+/// Открывает тело сообщения Garlic. `.None` — конверт не нам, испорчен или повторён.
+pub fn Garlic.open(mut g: Garlic, body: [u8], now_ms: u64) -> Option<Opened> needs { std.sys.Random } fails { std.os.Errno } {
+    if body.len < 28 || std.bytes.load_u32_be(body, 0).to_u64() + 4 != body.len { return .None }
+    let d = body[4..body.len]
+    let tag = std.bytes.load_u64_le(d, 0)
+    let .Some(waiting) = g.waiting.lookup(tag) else { return g.open_new(d, now_ms)? }
+    match waiting {
+        .Once(ticket, _) => {
+            let .Ok(plain) = (try ticket.open(d)) else { return .None }
+            g.waiting.remove(tag)
+            let .Ok(cloves) = (try parse_cloves(plain)) else { return .None }
+            .Some(Opened { from: .None, cloves })
+        }
+        .Reply(id, asked, _) => {
+            let .Ok(both) = (try asked.open(g.secret, d)) else { return .None }
+            let (keys, plain) = move both
+            g.waiting.remove(tag)
+            let .Some(i) = g.find(id) else { return .None }
+            // Ответов может быть несколько, ключи в них одни и те же; из двух наших NS побеждает то, на что ответили раньше.
+            if g.sessions[i].send is .None {
+                g.sessions[i].send = .Some(keys.send)
+                g.start_receiving(i, keys.receive)
+            }
+            g.opened(i, plain, .None, now_ms)?
+        }
+        .Data(id, set, ticket) => {
+            let .Ok(plain) = (try ticket.open(d)) else { return .None }
+            g.waiting.remove(tag)
+            let .Some(i) = g.find(id) else { return .None }
+            let place: Option<u64> = .None
+            for n in 0..g.sessions[i].receiving.len() { if g.sessions[i].receiving[n].tags.id == set { place = .Some(n) } }
+            let .Some(n) = place else { return .None }
+            g.sessions[i].receiving[n].used = std.num.max(g.sessions[i].receiving[n].used, ticket.index + 1)
+            g.prepare(i, n)
+            if g.sessions[i].reply_send is .Some(send) {
+                // Первое ES после нашего ответа: собеседник получил ключи.
+                g.sessions[i].send = .Some(send)
+                g.sessions[i].reply_send = .None
+                g.sessions[i].reply_key = .None
+                g.sessions[i].invited = .None
+            }
+            g.opened(i, plain, .Some((n, ticket.index)), now_ms)?
+        }
+    }
+}
+
+/// Первая цепочка меток после рукопожатия. Прежние больше не нужны: собеседник начал сеанс заново.
+fn Garlic.start_receiving(mut g: Garlic, i: u64, tags: TagSet) {
+    g.sessions[i].receiving = [Receiving { tags, used: 0, until_ms: .None }]
+    g.sessions[i].next_send = .None
+    g.sessions[i].next_receive = .None
+    g.sessions[i].acks = []
+    g.sessions[i].offered = .None
+    // Метки прежних цепочек ведут к тем же номерам, оставлять их нельзя.
+    let id = g.sessions[i].id
+    g.waiting.retain { _, w => match w { .Data(s, _, _) => s != id, _ => true } }
+    g.prepare(i, 0)
+}
+
+fn Garlic.open_new(mut g: Garlic, d: [u8], now_ms: u64) -> Option<Opened> needs { std.sys.Random } fails { std.os.Errno } {
+    let start = std.bytes.load_u64_le(d, 0)
+    for s in g.seen { if s.0 == start { return .None } }
+    let .Ok(both) = (try accept_session(g.secret, d)) else { return .None }
+    let (invited, plain) = move both
+    if !is_recent(plain, now_ms / 1000) { return .None }
+    if g.seen.len() >= MAX_SEEN { let _: Option<(u64, u64)> = try g.seen.remove(0) }
+    g.seen.push((start, now_ms))
+    let .Some(v) = invited else {
+        let .Ok(cloves) = (try parse_cloves(plain)) else { return .None }
+        return .Some(Opened { from: .None, cloves })
+    }
+    let i = g.session(v.peer, now_ms)
+    g.sessions[i].invited = .Some(v)
+    g.sessions[i].reply_key = .None
+    g.sessions[i].reply_send = .None
+    g.opened(i, plain, .None, now_ms)?
+}
+
+/// Свежее ли NS: в нём обязан быть блок DateTime.
+fn is_recent(plain: [u8], now_s: u64) -> bool {
+    let .Ok(blocks) = (try parse_blocks(plain)) else { return false }
+    for b in blocks {
+        if b.kind == BLOCK_DATE_TIME && b.to - b.from == 4 {
+            let sent = std.bytes.load_u32_be(plain, b.from).to_u64()
+            return sent + MAX_NS_AGE_S > now_s && sent < now_s + MAX_NS_AGE_S
+        }
+    }
+    false
+}
+
+/// Зубчики из открытого конверта. Доставка разрешена только нам самим: пересылать чужое по просьбе из письма мы не станем.
+fn parse_cloves(d: [u8]) -> Vec<Clove> fails { Malformed } {
+    let list: Vec<Clove> = []
+    for b in parse_blocks(d)? {
+        if b.kind != BLOCK_CLOVE { continue }
+        let r = Reader { at: b.from, end: b.to }
+        let way = (r.byte(d)? >> 5) & 3
+        if way == 1 { r.take(32)? }
+        if way > 1 { continue }
+        let kind = r.byte(d)?
+        let id = std.bytes.load_u32_be(d, r.take(4)?)
+        r.take(4)?
+        let body = std.bytes.Bytes.new()
+        body.push_bytes(d[r.at..r.end])
+        list.push(Clove { kind, id, body: move body })
+    }
+    list
+}
+
+/// Служебные блоки сеанса `i`. `at` — цепочка и номер метки, если это ES.
+fn Garlic.opened(mut g: Garlic, i: u64, plain: [u8], at: Option<(u64, u64)>, now_ms: u64) -> Option<Opened>
+    needs { std.sys.Random } fails { std.os.Errno } {
+    let .Ok(cloves) = (try parse_cloves(plain)) else { return .None }
+    let .Ok(blocks) = (try parse_blocks(plain)) else { return .None }
+    g.sessions[i].received_ms = now_ms
+    g.sessions[i].silent_ms = .None
+    let from = g.sessions[i].peer
+    for b in blocks {
+        let size = b.to - b.from
+        if b.kind == BLOCK_ACK {
+            for n in 0..size / 4 {
+                let set = std.bytes.load_u16_be(plain, b.from + n * 4).to_u64()
+                let index = std.bytes.load_u16_be(plain, b.from + n * 4 + 2).to_u64()
+                if g.sessions[i].offered is .Some((version, in_set, in_index)) && in_set == set && in_index == index {
+                    g.sessions[i].confirmed = version
+                    g.sessions[i].offered = .None
+                }
+            }
+        }
+        let .Some((n, index)) = at else { continue }
+        if b.kind == BLOCK_ACK_REQUEST && g.sessions[i].acks.len() < 64 {
+            g.sessions[i].acks.push((g.sessions[i].receiving[n].tags.id, index))
+        }
+        if b.kind == BLOCK_NEXT_KEY && (size == 3 || size == 35) {
+            let secret = bytes_32(std.sys.Random.bytes(32)?, 0)
+            // Непонятный ключ — забота собеседника: сообщение подлинное, остальное в нём годится.
+            let _: Option<()> = try g.next_key(i, n, plain[b.from..b.to], secret, now_ms)
+        }
+        if b.kind == BLOCK_TERMINATION { g.sessions[i].send = .None }
+    }
+    .Some(Opened { from: .Some(from), cloves })
+}
+
+/// Блок NextKey, пришедший по цепочке `n`.
+fn Garlic.next_key(mut g: Garlic, i: u64, n: u64, d: [u8], secret: [u8; 32], now_ms: u64) fails { Ntcp2Error } {
+    let flag = d[0]
+    let id = std.bytes.load_u16_be(d, 1).to_u64()
+    let given: Option<[u8; 32]> = if flag & KEY_PRESENT != 0 && d.len == 35 { .Some(bytes_32(d, 3)) } else { .None }
+    if flag & KEY_REVERSE != 0 {
+        // Ответ на нашу просьбу: дальше шифруем новой цепочкой.
+        let .Some(step) = g.sessions[i].next_send else { return }
+        let .Some(send) = g.sessions[i].send else { return }
+        let theirs = if step.fresh && step.id > 0 { step.id - 1 } else { step.id }
+        if !step.pending || id != theirs { return }
+        if given is .Some(key) { step.remote = key } else if step.id == 0 { return }
+        g.sessions[i].send = .Some(send.after(1 + step.id + id, step.secret, step.remote)?)
+        step.pending = false
+        g.sessions[i].next_send = .Some(step)
+        return
+    }
+    let fresh = flag & KEY_WANTED != 0
+    let step = match g.sessions[i].next_receive {
+        .Some(old) => {
+            // Просьбу повторяют в каждом сообщении, пока не получат ответ.
+            if old.id == id && old.fresh == fresh { return }
+            let next = if old.fresh { old.id + 1 } else { old.id }
+            if id != next || fresh == old.fresh { return }
+            old
+        }
+        .None => {
+            if id != 0 || !fresh || given is .None { return }
+            KeyStep { id, fresh, secret, remote: [0; 32], pending: true }
+        }
+    }
+    step.id = id
+    step.fresh = fresh
+    step.pending = true
+    if fresh { step.secret = secret }
+    if given is .Some(key) { step.remote = key }
+    let tags = g.sessions[i].receiving[n].tags.after(if fresh { 2 * id + 1 } else { 2 * id }, step.secret, step.remote)?
+    g.sessions[i].receiving[n].until_ms = .Some(now_ms + OLD_TAGS_MS)
+    if g.sessions[i].receiving.len() >= 4 { let _: Option<Receiving> = try g.sessions[i].receiving.remove(0) }
+    g.sessions[i].receiving.push(Receiving { tags, used: 0, until_ms: .None })
+    g.sessions[i].next_receive = .Some(step)
+    g.prepare(i, g.sessions[i].receiving.len() - 1)
+}
+
+fn put_clove(kind: u8, id: u32, now_ms: u64, body: [u8], mut out: std.bytes.Bytes) requires body.len <= 60_000 {
+    out.push_byte(BLOCK_CLOVE)
+    out.push_u16_be((body.len + 10).to_u16())
+    out.push_byte(0)
+    out.push_byte(kind)
+    out.push_u32_be(id)
+    out.push_u32_be((now_ms / 1000 + 10).to_u32())
+    out.push_bytes(body)
+}
+
+/// Тело DatabaseStore с LeaseSet получателя `hash`; `token` — номер подтверждения и туннель, куда его прислать.
+pub fn store_lease_set(hash: [u8; 32], lease_set: [u8], token: Option<(u32, Lease)>) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(hash)
+    b.push_byte(STORE_LEASE_SET_2)
+    match token {
+        .Some((id, back)) => {
+            b.push_u32_be(id)
+            b.push_u32_be(back.tunnel)
+            b.push_bytes(back.gateway)
+        }
+        .None => b.push_u32_be(0)
+    }
+    b.push_bytes(lease_set)
+    b
+}
+
+fn fresh_key() -> HiddenKey needs { std.sys.Random } fails { std.os.Errno } {
+    loop {
+        if HiddenKey.from_random(std.sys.Random.bytes(33)?) is .Some(k) { return k }
+    }
+}
+
+/// Тело сообщения Garlic для владельца ключа `peer`. `message` пуст, когда нужны только служебные блоки.
+pub fn Garlic.seal(mut g: Garlic, peer: [u8; 32], message: Option<Clove>, now_ms: u64) -> std.bytes.Bytes
+    needs { std.sys.Random } fails { std.os.Errno, Ntcp2Error } {
+    let i = g.session(peer, now_ms)
+    if g.sessions[i].silent_ms is .Some(since) && now_ms > since + SILENCE_MS {
+        g.sessions[i].send = .None
+        g.sessions[i].silent_ms = .None
+    }
+    if g.sessions[i].silent_ms is .None { g.sessions[i].silent_ms = .Some(now_ms) }
+    let first = g.sessions[i].invited is .Some(_) || g.sessions[i].send is .None
+
+    let plain = std.bytes.Bytes.new()
+    if first {
+        plain.push_byte(BLOCK_DATE_TIME)
+        plain.push_u16_be(4)
+        plain.push_u32_be((now_ms / 1000).to_u32())
+    }
+    let stale = g.sessions[i].confirmed != g.version
+    let again = g.sessions[i].offered is .None || now_ms > g.sessions[i].offered_ms + LEASE_SET_AGAIN_MS
+    if g.version > 0 && (first || (stale && again)) {
+        put_clove(DATABASE_STORE, std.bytes.load_u32_be(std.sys.Random.bytes(4)?, 0), now_ms, store_lease_set(g.hash, g.lease_set, .None), mut plain)
+        if g.sessions[i].send is .Some(send) && !first {
+            plain.push_byte(BLOCK_ACK_REQUEST)
+            plain.push_u16_be(1)
+            plain.push_byte(0)
+            g.sessions[i].offered = .Some((g.version, send.id, send.next))
+            g.sessions[i].offered_ms = now_ms
+        }
+    }
+    if message is .Some(m) { put_clove(m.kind, m.id, now_ms, m.body, mut plain) }
+
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(0)
+    if g.sessions[i].invited is .Some(invited) {
+        let key = if g.sessions[i].reply_key is .Some(k) { k } else { fresh_key()? }
+        let padding = std.sys.Random.bytes(16)?
+        put_padding(padding, mut plain)
+        let keys = invited.reply(key, plain, mut out)?
+        g.sessions[i].invited = .Some(invited)
+        if g.sessions[i].reply_key is .None {
+            g.sessions[i].reply_key = .Some(key)
+            g.sessions[i].reply_send = .Some(keys.send)
+            g.start_receiving(i, keys.receive)
+        }
+    } else if g.sessions[i].send is .Some(send) {
+        g.put_debts(i, send, mut plain)?
+        put_padding(std.sys.Random.bytes(16)?, mut plain)
+        if send.next >= MAX_TAGS { fail .BadLength }
+        let ticket = send.step()
+        g.sessions[i].send = .Some(send)
+        ticket.seal(plain, mut out)?
+    } else {
+        put_padding(std.sys.Random.bytes(16)?, mut plain)
+        let asked = ask_session(g.secret, peer, fresh_key()?, plain, mut out)?
+        let tags = asked.tags
+        for _ in 0..REPLY_TAGS { g.waiting.insert(tags.step().tag, .Reply(g.sessions[i].id, asked, now_ms + REPLY_WAIT_MS)) }
+    }
+    let size = (out.len() - 4).to_u32()
+    std.bytes.store_u32_be_slice(mut out.slice_mut(0, 4), 0, size)
+    out
+}
+
+/// От 0 до 15 байт заполнения, чтобы длина не выдавала содержимое точно.
+fn put_padding(random: [u8], mut out: std.bytes.Bytes) requires random.len == 16 {
+    let size = (random[0] & 15).to_u64()
+    out.push_byte(BLOCK_PADDING)
+    out.push_u16_be(size.to_u16())
+    out.push_bytes(random[1..1 + size])
+}
+
+/// Подтверждения и ключи, которые мы должны собеседнику.
+fn Garlic.put_debts(mut g: Garlic, i: u64, send: TagSet, mut out: std.bytes.Bytes) needs { std.sys.Random } fails { std.os.Errno } {
+    if !g.sessions[i].acks.is_empty() {
+        out.push_byte(BLOCK_ACK)
+        out.push_u16_be((g.sessions[i].acks.len() * 4).to_u16())
+        for (set, index) in g.sessions[i].acks {
+            out.push_u16_be(set.to_u16())
+            out.push_u16_be(index.to_u16())
+        }
+        g.sessions[i].acks = []
+    }
+    if g.sessions[i].next_receive is .Some(step) && step.pending {
+        put_next_key(KEY_REVERSE, if step.fresh || step.id == 0 { step.id } else { step.id - 1 }, step, mut out)
+    }
+    if send.next >= STEP_AFTER && !(g.sessions[i].next_send is .Some(s) && s.pending) {
+        let secret = bytes_32(std.sys.Random.bytes(32)?, 0)
+        g.sessions[i].next_send = .Some(match g.sessions[i].next_send {
+            .None => KeyStep { id: 0, fresh: true, secret, remote: [0; 32], pending: true }
+            .Some(old) => if !old.fresh || old.id == 0 {
+                KeyStep { id: old.id + 1, fresh: true, secret, remote: old.remote, pending: true }
+            } else {
+                KeyStep { id: old.id, fresh: false, secret: old.secret, remote: old.remote, pending: true }
+            }
+        })
+    }
+    if g.sessions[i].next_send is .Some(step) && step.pending {
+        put_next_key(if !step.fresh || step.id == 0 { KEY_WANTED } else { 0 }, step.id, step, mut out)
+    }
+}
+
+fn put_next_key(flag: u8, id: u64, step: KeyStep, mut out: std.bytes.Bytes) {
+    out.push_byte(BLOCK_NEXT_KEY)
+    out.push_u16_be(if step.fresh { 35 } else { 3 })
+    out.push_byte(if step.fresh { flag | KEY_PRESENT } else { flag })
+    out.push_u16_be(id.to_u16())
+    if step.fresh { out.push_bytes(std.crypto.x25519_public(step.secret)) }
+}
+
+/// Забывает просроченное. Возвращает ключи тех, кому мы должны служебные блоки, а сказать больше нечего.
+pub fn Garlic.tick(mut g: Garlic, now_ms: u64) -> Vec<[u8; 32]> {
+    g.sessions.retain(|s| now_ms < s.received_ms + IDLE_MS)
+    let owed: Vec<[u8; 32]> = []
+    // Живые цепочки: сеанс, цепочка, самая старая метка, которую ещё ждём.
+    let alive: Map<(u64, u64), u64> = Map.new()
+    let known: Set<u64> = Set.new()
+    for i in 0..g.sessions.len() {
+        let receiving = g.sessions[i].receiving.clone()
+        receiving.retain(|r| match r.until_ms { .Some(t) => now_ms < t, .None => true })
+        g.sessions[i].receiving = receiving
+        known.insert(g.sessions[i].id)
+        for r in g.sessions[i].receiving { alive.insert((g.sessions[i].id, r.tags.id), r.used.saturating_sub(MAX_BEHIND)) }
+        let answering = g.sessions[i].next_receive is .Some(k) && k.pending
+        if g.sessions[i].send is .Some(_) && (answering || !g.sessions[i].acks.is_empty()) { owed.push(g.sessions[i].peer) }
+    }
+    g.waiting.retain { _, w => match w {
+        .Once(_, until) => now_ms < until
+        .Reply(id, _, until) => now_ms < until && known.contains(id)
+        .Data(id, set, t) => match alive.lookup((id, set)) { .Some(from) => t.index >= from, .None => false }
+    } }
+    owed
+}

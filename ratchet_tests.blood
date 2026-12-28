@@ -1,0 +1,105 @@
+namespace i2pp
+
+fn unhex(s: str) -> Vec<u8> fails { std.Malformed } { std.enc.hex_decode_vec(s)? }
+
+test "elligator matches the reference" {
+    assert elligator_encode(bytes_32(unhex("07b5a2330e5f657ac2ecd104b2fa4c7a36071ed40457eb17dff0278a78caf92b")?, 0), 189) == .Some(bytes_32(unhex("6d90471346cc0b139d3692dcc88eca18511c06f46113b863b30820daa15af3be")?, 0))
+    assert elligator_encode(bytes_32(unhex("4f28632729cd4eab681fb57b8b28d7e15245726b56f43cf42f1d46ac67fd5d3d")?, 0), 63) is .None
+    assert elligator_encode(bytes_32(unhex("026daf8f54d253ed22ac0f9b2878121f4bd619feaa656e015044354633fe6760")?, 0), 63) == .Some(bytes_32(unhex("168b67db89894e77fde95882b7e3c2eccd43997be21e682818cff92848e8e804")?, 0))
+    assert elligator_encode(bytes_32(unhex("8dac69703f8ebf268efe8dd2b03016a4780266d5ceb076a7023a5dba11a19d58")?, 0), 104) == .Some(bytes_32(unhex("0462358faf9b6e4da9ae9f9950f5acd29d449ca774e339891a3fb25b8b11855d")?, 0))
+    assert elligator_encode(bytes_32(unhex("8a4f460e256eda3a7ee96b97328ff61d2f8bd8d63015250c5b942c9cac01b75c")?, 0), 204) is .None
+    assert elligator_encode(bytes_32(unhex("594bac1e1bdf204f5a406a245ef0e2e18ea5b5a0c25b366e7ff344a53edea542")?, 0), 248) is .None
+    assert elligator_decode(bytes_32(unhex("aa6114dfb2335c01fbee9e35ab3c0ac619c62937bfe3caf537f37ffb5991752a")?, 0)) == .Some(bytes_32(unhex("660a0ab1f52e126c1e7f814438c07fb50dfeee0b60d7cfde31661105f2e7892d")?, 0))
+    assert elligator_decode(bytes_32(unhex("801d56df0cba9e2a5de70f4aba744b50f26b23f62869ea32968c0a8a8e5449e0")?, 0)) == .Some(bytes_32(unhex("56e22712b0f6da3459bd2f13da8032295395c9c60ac84668211ab6e5d63db105")?, 0))
+    assert elligator_decode(bytes_32(unhex("444c86ada1da2fa02b6e6c346dd6812e97cde3f03456f3f717e9cdb03baa6632")?, 0)) == .Some(bytes_32(unhex("2967cfe79f67fba304184489f7357722a0c16ab532c65130aadf73c57739a65e")?, 0))
+    assert elligator_decode(bytes_32(unhex("26c270f7968e10f73241cce457ef1a62f06d7d4c1ca085058af1765c9153376a")?, 0)) == .Some(bytes_32(unhex("9e63e7f6b476250e7cbc3781298bd13076cccc60e6c4e7575303f349b1f4f15c")?, 0))
+    assert elligator_decode(bytes_32(unhex("0000000000000000000000000000000000000000000000000000000000000000")?, 0)) == .Some(bytes_32(unhex("0000000000000000000000000000000000000000000000000000000000000000")?, 0))
+    assert elligator_decode(bytes_32(unhex("f6ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff3f")?, 0)) == .Some(bytes_32(unhex("9cdb525555555555555555555555555555555555555555555555555555555555")?, 0))
+    assert elligator_decode(bytes_32(unhex("f7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff3f")?, 0)) is .None
+}
+
+/// Ключи Алисы и Боба, их одноразовые ключи и переписка, посчитанная независимо.
+priv struct Talk { alice: [u8; 32], bob: [u8; 32], alice_fresh: Vec<u8>, bob_fresh: Vec<u8>, ns: Vec<u8>, nsr: Vec<u8>, nsr_2: Vec<u8> }
+
+priv fn talk() -> Talk fails { std.Malformed } {
+    Talk {
+        alice: bytes_32(unhex("80187c2a931b90ef64b84c25fc2d894300ffac10696af454b3de254d842541d1")?, 0),
+        bob: bytes_32(unhex("af6a659a8f5a0d964db7dd00961392984a198dadab432ab5b9688056e6d8e610")?, 0),
+        alice_fresh: unhex("2767594f6b4ef85a9a668ad1263a5a4ec51d127b919148b23fd1d750864c4d2f7b")?,
+        bob_fresh: unhex("0191f2bfb28f8e5b3a1d4ad839d17f67e812a004ef958f8ca637a9c90943386b5d")?,
+        ns: unhex("33ed79175ce5520ff004f1f895e6ef5cd959d7c037493929fe0e35758c987c4058063d67aeb44372cb0a27d679c22c57437f4997788a1faa9f25af84e0abf3d5e61e53579a38386d5a96cadeb994c5b787fa9c0ec28a238e7f1e50c3d27656fabc03314d577e5a012e865a")?,
+        nsr: unhex("1182c141ebb1ca9c10563348bd5065f074ef2d47748b5035b12a55f2e4161ec11118e9ce412edd434e7e14c690230d04c203dbb4ed9776326c225ad63d8af45fb6162eaa784a6e75848d553bff")?,
+        nsr_2: unhex("c89df2c858d4fb8e10563348bd5065f074ef2d47748b5035b12a55f2e4161ec11118e9ce412edd434b43c9a52a6ff1b51e9e83fd8dd05cb30b63cee254632e6128722758fe1d804e")?,
+    }
+}
+
+test "a session runs both ways and matches the reference" {
+    let t = talk()?
+    let .Some(alice_key) = HiddenKey.from_random(t.alice_fresh) else { return }
+    let .Some(bob_key) = HiddenKey.from_random(t.bob_fresh) else { return }
+    let bob_public = std.crypto.x25519_public(t.bob)
+    let out = std.bytes.Bytes.new()
+    let asked = ask_session(t.alice, bob_public, alice_key, b"first words", mut out)?
+    assert out.view_of() == t.ns.view_of()
+
+    let (invited, first) = accept_session(t.bob, t.ns)?
+    assert first.view_of() == b"first words"
+    let .Some(i) = invited else { fail std.Malformed { at: 0 } }
+    assert i.peer == std.crypto.x25519_public(t.alice)
+    let nsr = std.bytes.Bytes.new()
+    let bob = i.reply(bob_key, b"hello", mut nsr)?
+    assert nsr.view_of() == t.nsr.view_of()
+    let again = std.bytes.Bytes.new()
+    i.reply(bob_key, b"", mut again)?
+    assert again.view_of() == t.nsr_2.view_of()
+
+    let replies = asked.tags
+    assert replies.step().tag == std.bytes.load_u64_le(t.nsr, 0)
+    assert replies.step().tag == std.bytes.load_u64_le(t.nsr_2, 0)
+    let (alice, hello) = asked.open(t.alice, t.nsr)?
+    assert hello.view_of() == b"hello"
+    let send = alice.send
+    let receive = bob.receive
+    let expected = [
+        "f31873ea7ac2afa1a04f19c4f3e082ab89d83dcc056f3d491585e332803341e688",
+        "843a486294b1588f8db2b734e86e89809f47304b9f26af316f3dbc19e9caea5559",
+        "d8b97006aab41aae672f59238d93c781d7e2e37ce6b48cb14c6405fb3635a28c11",
+        "5b94fc8ac3c992df888aed545db7f34314ac7ace8a949d77e9dfcde07e89cbeafc",
+    ]
+    for n in 0..4 {
+        let m = std.bytes.Bytes.new()
+        send.step().seal("message $n", mut m)?
+        assert m.view_of() == unhex(expected[n])?.view_of()
+        assert receive.step().open(m)?.view_of() == std.bytes.of_str("message $n").view_of()
+    }
+    // Следующая цепочка начинается от корня предыдущей.
+    let next = send.after(1, bytes_32(unhex("dc7b59604dcf1994241e5bd715f65202d028ec73f74ef60b3ca52fb54ebd502e")?, 0), bytes_32(unhex("312ca6eea4a84c0c49132157603dc025820e2ca89e3be3be9f579c39bbeb3c64")?, 0))?
+    let m = std.bytes.Bytes.new()
+    next.step().seal("after", mut m)?
+    assert m.view_of() == unhex("98f1c2989498d7bfe7d8f40efb9511ec58cadc594b226877a148d56351")?.view_of()
+}
+
+test "an anonymous message opens without an invitation" {
+    let (invited, text) = accept_session(talk()?.bob, unhex("33ed79175ce5520ff004f1f895e6ef5cd959d7c037493929fe0e35758c987c4019cc6900ba6e861b13a978165b90d87fb343ab5e080e79e49637c5498e8fc495f0609d8f45eb29ed75054649b1a7f8bd5aeae8c0d2399eabf6c64cefc8f828674353aa2d45a6")?)?
+    assert invited is .None && text.view_of() == b"nobody"
+}
+
+test "any changed or missing byte is refused" {
+    let t = talk()?
+    let .Some(alice_key) = HiddenKey.from_random(t.alice_fresh) else { return }
+    let out = std.bytes.Bytes.new()
+    let asked = ask_session(t.alice, std.crypto.x25519_public(t.bob), alice_key, b"first words", mut out)?
+    for i in 0..t.ns.len() {
+        // Два старших бита спрятанного ключа ничего не значат, их меняет каждый отправитель.
+        let bad = t.ns.clone()
+        bad[i] = bad[i] ^ 1
+        assert (try accept_session(t.bob, bad)) is .Err(_)
+        assert (try accept_session(t.bob, t.ns[0..i])) is .Err(_)
+    }
+    for i in 0..t.nsr.len() {
+        let bad = t.nsr.clone()
+        bad[i] = bad[i] ^ 1
+        assert (try asked.open(t.alice, bad)) is .Err(_)
+        assert (try asked.open(t.alice, t.nsr[0..i])) is .Err(_)
+    }
+}

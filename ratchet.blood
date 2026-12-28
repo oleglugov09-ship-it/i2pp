@@ -1,0 +1,169 @@
+/// Сквозное шифрование I2P: ECIES-X25519-AEAD-Ratchet. Только байты и ключи, без сети и часов.
+/// Формат: https://i2p.net/en/docs/specs/ecies/
+///
+/// Алиса -> Боб: New Session (NS)       — Noise IK; Алиса называет себя, но пересылка старого сообщения пройдёт.
+/// Боб -> Алиса: New Session Reply (NSR) — Боб доказал, кто он, и у обоих появились ключи.
+/// Дальше:       Existing Session (ES)  — метка в 8 байт и шифр; у каждого сообщения свой ключ, старые не хранятся.
+namespace i2pp
+
+/// Одноразовый ключ, публичную половину которого можно спрятать.
+@derive(Copy)
+pub struct HiddenKey { secret: [u8; 32], public: [u8; 32], hidden: [u8; 32] }
+
+/// Пробует сделать ключ из 33 случайных байт; годится примерно каждый второй.
+pub fn HiddenKey.from_random(random: [u8]) -> Option<HiddenKey> requires random.len == 33 {
+    let secret = bytes_32(random, 0)
+    let public = std.crypto.x25519_public(secret)
+    let .Some(hidden) = elligator_encode(public, random[32]) else { return .None }
+    .Some(HiddenKey { secret, public, hidden })
+}
+
+/// Цепочка меток и ключей одного направления. Каждый шаг необратим: из нового состояния старое не вычислить.
+@derive(Copy)
+pub struct TagSet {
+    pub id: u64
+    /// Начало следующей цепочки, см. [[TagSet.after]].
+    root: [u8; 32]
+    tag_chain: [u8; 32]
+    tag_salt: [u8; 32]
+    key_chain: [u8; 32]
+    /// Номер следующей метки.
+    pub next: u64
+}
+
+/// Метка сообщения, её номер и ключ.
+@derive(Copy)
+pub struct Ticket { pub index: u64, pub tag: u64, key: [u8; 32] }
+
+/// Номер метки уходит собеседнику в двух байтах.
+pub const MAX_TAGS: u64 = 65535
+
+fn TagSet.new(id: u64, root: [u8; 32], secret: [u8; 32]) -> TagSet {
+    let (next_root, seed) = hkdf_2(root, secret, b"KDFDHRatchetStep")
+    let (tags, keys) = hkdf_2(seed, b"", b"TagAndKeyGenKeys")
+    let (tag_chain, tag_salt) = hkdf_2(tags, b"", b"STInitialization")
+    TagSet { id, root: next_root, tag_chain, tag_salt, key_chain: keys, next: 0 }
+}
+
+/// Следующая цепочка: старый корень и новый общий секрет. Украденные ключи с этого места бесполезны.
+pub fn TagSet.after(s: TagSet, id: u64, secret: [u8; 32], public: [u8; 32]) -> TagSet fails { Ntcp2Error } {
+    let shared = std.crypto.x25519_shared(secret, public) catch { std.crypto.X25519Error.LowOrderPoint => fail .WeakKey }
+    let (key, _) = hkdf_2(shared, b"", b"XDHRatchetTagSet")
+    TagSet.new(id, s.root, key)
+}
+
+pub fn TagSet.step(mut s: TagSet) -> Ticket requires s.next < MAX_TAGS {
+    let (tag_chain, tag) = hkdf_2(s.tag_chain, s.tag_salt, b"SessionTagKeyGen")
+    let (key_chain, key) = hkdf_2(s.key_chain, b"", b"SymmetricRatchet")
+    let index = s.next
+    s.tag_chain = tag_chain
+    s.key_chain = key_chain
+    s.next = index + 1
+    Ticket { index, tag: std.bytes.load_u64_le(tag, 0), key }
+}
+
+/// Метки ответов NSR. Ключи этой цепочки не нужны: ответ шифруется ключами Noise.
+fn reply_tags(chain: [u8; 32]) -> TagSet {
+    let (key, _) = hkdf_2(chain, b"", b"SessionReplyTags")
+    TagSet.new(0, chain, key)
+}
+
+fn tag_bytes(tag: u64) -> [u8; 8] {
+    let out: [u8; 8] = [0; 8]
+    std.bytes.store_u64_le_slice(mut out, 0, tag)
+    out
+}
+
+/// Дописывает сообщение ES. Байты метки — первые восемь.
+pub fn Ticket.seal(t: Ticket, payload: [u8], mut out: std.bytes.Bytes) fails { Ntcp2Error } {
+    let tag = tag_bytes(t.tag)
+    out.push_bytes(tag)
+    aead_seal(t.key, t.index, tag, payload, mut out)?
+}
+
+/// Открывает сообщение ES, у которого метка `t.tag`.
+pub fn Ticket.open(t: Ticket, d: [u8]) -> std.bytes.Bytes fails { Ntcp2Error } {
+    if d.len < 24 { fail .BadLength }
+    aead_open(t.key, t.index, tag_bytes(t.tag), d[8..d.len])?
+}
+
+fn Noise.for_session(remote_static: [u8; 32]) -> Noise {
+    let name = std.crypto.sha256("Noise_IKelg2+hs2_25519_ChaChaPoly_SHA256")
+    Noise { h: sha256_2(std.crypto.sha256(name), remote_static), ck: name, k: [0; 32] }
+}
+
+/// Мы отправили NS и ждём NSR.
+@derive(Copy)
+pub struct Asked { noise: Noise, ephemeral: [u8; 32], pub tags: TagSet }
+
+/// Ключи обоих направлений после NSR.
+@derive(Copy)
+pub struct SessionKeys { pub send: TagSet, pub receive: TagSet }
+
+/// Дописывает NS с `payload` для владельца ключа `peer`.
+pub fn ask_session(our_secret: [u8; 32], peer: [u8; 32], fresh: HiddenKey, payload: [u8], mut out: std.bytes.Bytes) -> Asked fails { Ntcp2Error } {
+    let noise = Noise.for_session(peer)
+    out.push_bytes(fresh.hidden)
+    noise.mix_hash(fresh.public)
+    noise.mix_key(fresh.secret, peer)?
+    noise.seal(0, std.crypto.x25519_public(our_secret), mut out)?
+    noise.mix_key(our_secret, peer)?
+    noise.seal(0, payload, mut out)?
+    Asked { noise, ephemeral: fresh.secret, tags: reply_tags(noise.ck) }
+}
+
+/// Открывает NSR `d`. Боб может прислать несколько ответов: ключи во всех одинаковые.
+pub fn Asked.open(a: Asked, our_secret: [u8; 32], d: [u8]) -> (SessionKeys, std.bytes.Bytes) fails { Ntcp2Error } {
+    if d.len < 72 { fail .BadLength }
+    let .Some(public) = elligator_decode(bytes_32(d, 8)) else { fail .WeakKey }
+    let noise = a.noise
+    noise.mix_hash(d[0..8])
+    noise.mix_hash(public)
+    noise.mix_key(a.ephemeral, public)?
+    noise.mix_key(our_secret, public)?
+    aead_open(noise.k, 0, noise.h, d[40..56])?
+    noise.mix_hash(d[40..56])
+    let (to_bob, to_alice) = hkdf_2(noise.ck, b"", b"")
+    let (key, _) = hkdf_2(to_alice, b"", b"AttachPayloadKDF")
+    let payload = aead_open(key, 0, noise.h, d[56..d.len])?
+    (SessionKeys { send: TagSet.new(0, noise.ck, to_bob), receive: TagSet.new(0, noise.ck, to_alice) }, payload)
+}
+
+/// Мы получили NS.
+@derive(Copy)
+pub struct Invited { noise: Noise, ephemeral: [u8; 32], pub peer: [u8; 32], tags: TagSet }
+
+/// Открывает NS. `.None` вместо приглашения — отправитель не назвался и ответа не ждёт.
+pub fn accept_session(our_secret: [u8; 32], d: [u8]) -> (Option<Invited>, std.bytes.Bytes) fails { Ntcp2Error } {
+    if d.len < 96 { fail .BadLength }
+    let .Some(ephemeral) = elligator_decode(bytes_32(d, 0)) else { fail .WeakKey }
+    let noise = Noise.for_session(std.crypto.x25519_public(our_secret))
+    noise.mix_hash(ephemeral)
+    noise.mix_key(our_secret, ephemeral)?
+    let opened = aead_open(noise.k, 0, noise.h, d[32..80])?
+    noise.mix_hash(d[32..80])
+    let peer = bytes_32(opened, 0)
+    let zero: [u8; 32] = [0; 32]
+    if peer == zero { return (.None, aead_open(noise.k, 1, noise.h, d[80..d.len])?) }
+    noise.mix_key(our_secret, peer)?
+    let payload = aead_open(noise.k, 0, noise.h, d[80..d.len])?
+    noise.mix_hash(d[80..d.len])
+    (.Some(Invited { noise, ephemeral, peer, tags: reply_tags(noise.ck) }), payload)
+}
+
+/// Дописывает NSR с `payload`. Вызывать можно не раз, но каждый раз с тем же `fresh`: из него следуют ключи сеанса.
+pub fn Invited.reply(mut i: Invited, fresh: HiddenKey, payload: [u8], mut out: std.bytes.Bytes) -> SessionKeys fails { Ntcp2Error } {
+    let tag = tag_bytes(i.tags.step().tag)
+    out.push_bytes(tag)
+    out.push_bytes(fresh.hidden)
+    let noise = i.noise
+    noise.mix_hash(tag)
+    noise.mix_hash(fresh.public)
+    noise.mix_key(fresh.secret, i.ephemeral)?
+    noise.mix_key(fresh.secret, i.peer)?
+    noise.seal(0, b"", mut out)?
+    let (to_bob, to_alice) = hkdf_2(noise.ck, b"", b"")
+    let (key, _) = hkdf_2(to_alice, b"", b"AttachPayloadKDF")
+    aead_seal(key, 0, noise.h, payload, mut out)?
+    SessionKeys { send: TagSet.new(0, noise.ck, to_alice), receive: TagSet.new(0, noise.ck, to_bob) }
+}
