@@ -44,7 +44,7 @@ with tempfile.TemporaryDirectory() as root:
     check('каждый узел создал ровно один участок', code == 0 and [len(fresh[n]) for n in 'АБВ'] == [1, 1, 1] and 'gateway' in fresh['А'][0] and not any('gateway' in fresh[n][0] for n in 'БВ'))
     for path, n in (([o], 1), ([a, o, c], 2), ([a, b, o], 3)):
         code, said = tunnel(path)
-        check(f'отказ узла {n} из {len(path)} замечен', code == 1 and f'Узел {n} отказался, код 30' in said, said)
+        check(f'отказ узла {n} из {len(path)} замечен', code == 1 and f'Туннель: узел {n} отказался, код 30' in said, said)
     check(f'потеряно в очередях i2pd: {lost}, допустимо не больше трёх', lost <= 3)
     b.p.kill(); b.p.wait()
     code, said = tunnel([a, b, c], retry=False); check('мёртвый средний узел: ответа нет', code == 1 and 'Туннель построен' not in said, said); print('   ', said.strip())

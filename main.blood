@@ -74,91 +74,6 @@ fn inspect(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.
     if info.signature == Signature.Valid { 0 } else { 1 }
 }
 
-/// Строит туннель через роутеры из файлов `paths` и, если `text` не пуст, проводит его по туннелю к нам.
-fn tunnel(paths: [str], text: str) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random }
-    fails { std.sys.IoError, std.os.Errno, Malformed, ConnectError } requires paths.len >= 1 && paths.len <= MAX_HOPS {
-    let infos: Vec<RouterInfo> = []
-    let hops: Vec<Hop> = []
-    for path in paths {
-        let info = parse_router_info(std.sys.Fs.read(path)?)?
-        if info.signature != Signature.Valid { fail .Unsigned }
-        let .Some(key) = info.encryption_key else {
-            std.sys.Stdio.eprintln("У роутера старый ключ ElGamal, туннели через такие не строим")
-            return 1
-        }
-        for h in hops {
-            if h.hash == info.hash {
-                std.sys.Stdio.eprintln("Роутер встречается в туннеле дважды")
-                return 1
-            }
-        }
-        hops.push(Hop { hash: info.hash, key })
-        infos.push(move info)
-    }
-
-    // Шлюзу отправляем, от последнего узла получаем. Входящих соединений у нас нет, поэтому к последнему подключаемся
-    // заранее и под тем же именем: увидев открытое соединение, он воспользуется им.
-    let (gate_at, gate_peer) = ntcp2_peer(infos[0])?
-    let router = new_router(gate_peer.net_id)?
-    let gate = std.sys.Net.connect(gate_at, .Some(CONNECT_TIMEOUT))?
-    defer std.sys.Net.close_quiet(move gate)
-    let links: Vec<Link> = [Link.open_as(gate, move gate_peer, router)?]
-    if hops.len() == 1 { return converse(mut links, gate, gate, hops, router.hash(), text)? }
-
-    let (end_at, end_peer) = ntcp2_peer(infos[infos.len() - 1])?
-    let end = std.sys.Net.connect(end_at, .Some(CONNECT_TIMEOUT))?
-    defer std.sys.Net.close_quiet(move end)
-    links.push(Link.open_as(end, move end_peer, router)?)
-    converse(mut links, gate, end, hops, router.hash(), text)?
-}
-
-/// Просит построить туннель и проводит по нему `text`. `gate` ведёт к шлюзу, первой из `links`; `end` — к последнему
-/// узлу, последней из них. У туннеля из одного узла это одно соединение.
-fn converse(mut links: Vec<Link>, gate: std.os.Fd, end: std.os.Fd, hops: [Hop], us: [u8; 32], text: str) -> u8
-    needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random }
-    fails { std.sys.IoError, std.os.Errno, Malformed, ConnectError }
-    requires links.len() >= 1 && hops.len >= 1 && hops.len <= MAX_HOPS && text.len() <= MAX_TEXT {
-    let last = links.len() - 1
-    let (request, ask) = ask_tunnel(hops, us)?
-    links[0].send(gate, ask)?
-    match links[last].built(end, request)? {
-        .Some(.Accepted) => {}
-        .Some(.Rejected(i, code)) => {
-            std.sys.Stdio.eprintln("Узел ${i + 1} отказался, код $code")
-            return 1
-        }
-        .None => {
-            std.sys.Stdio.eprintln("Ответа на просьбу о туннеле нет")
-            return 1
-        }
-    }
-    std.sys.Stdio.write_out("Туннель построен\n")?
-    for h in hops { std.sys.Stdio.write_out("  ${i2p_base64(h.hash)}\n")? }
-    std.sys.Stdio.write_out("Номер:  ${request.tunnel.gateway_id}\n")?
-
-    if !text.is_empty() {
-        // Тело сообщения Data: длина и содержимое.
-        let body = std.bytes.Bytes.new()
-        body.push_u32_be(text.len().to_u32())
-        body.push_str(text)
-        let (id, message) = through_gateway(request.tunnel, body)?
-        links[0].send(gate, message)?
-        let .Some(got) = links[last].delivered(end, request.tunnel, id)? else {
-            std.sys.Stdio.eprintln("Сообщение по туннелю не пришло")
-            return 1
-        }
-        if got.body.view_of() != body.view_of() {
-            std.sys.Stdio.eprintln("По туннелю пришло не то, что отправили")
-            return 1
-        }
-        std.sys.Stdio.write_out("Пришло: $text\n")?
-    }
-    links[last].bye(end)
-    if last > 0 { links[0].bye(gate) }
-    0
-}
-
 fn search_command(path: str, key: [u8; 32]) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError, Malformed, ConnectError } {
@@ -233,21 +148,25 @@ fn lookup(path: str, key: [u8; 32]) -> u8
     1
 }
 
-/// Больше в одно сообщение I2NP с запасом не поместится.
-priv const MAX_TEXT: u64 = 59_000
+fn count_fits(n: u64) -> bool { n >= 1 && n <= MAX_HOPS }
 
-/// `Tunnel` хранит место первого файла среди аргументов.
+/// `Tunnel` хранит место первого файла среди аргументов, `Circle` — его и место разделителя.
 @derive(Copy)
-priv enum Command { Inspect, Connect, Tunnel(u64), Lookup([u8; 32]), Search([u8; 32]) }
+priv enum Command { Inspect, Connect, Tunnel(u64), Circle(u64, u64), Lookup([u8; 32]), Search([u8; 32]) }
 
 fn parse_command(args: [str]) -> Option<Command> {
     if args.len == 2 && args[0] == "inspect" { return .Some(.Inspect) }
     if args.len == 2 && args[0] == "connect" { return .Some(.Connect) }
-    if args.len >= 2 && args[0] == "tunnel" {
+    if args.len >= 2 && (args[0] == "tunnel" || args[0] == "circle") {
         let first: u64 = if args[1] == "-m" { 3 } else { 1 }
-        let hops = args.len.saturating_sub(first)
-        let fits = first == 1 || args.len > 2 && args[2].len() <= MAX_TEXT
-        return if hops >= 1 && hops <= MAX_HOPS && fits { .Some(.Tunnel(first)) } else { .None }
+        if first == 3 && (args.len < 3 || args[2].len() > MAX_TEXT) { return .None }
+        if args[0] == "tunnel" { return if count_fits(args.len.saturating_sub(first)) { .Some(.Tunnel(first)) } else { .None } }
+        for i in first..args.len {
+            if args[i] == "--" {
+                return if count_fits(i - first) && count_fits(args.len - i - 1) { .Some(.Circle(first, i)) } else { .None }
+            }
+        }
+        return .None
     }
     if args.len == 3 && (args[0] == "lookup" || args[0] == "search") {
         let hash = i2p_base64_decode(args[2])
@@ -263,7 +182,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
         let .Some(command) = parse_command(args) else {
-            std.sys.Stdio.eprintln("Использование:\n  i2pp inspect ФАЙЛ\n  i2pp connect ФАЙЛ\n  i2pp lookup ФАЙЛ ХЕШ\n  i2pp search ФАЙЛ ХЕШ\n  i2pp tunnel [-m ТЕКСТ] ФАЙЛ...")
+            std.sys.Stdio.eprintln("Использование:\n  i2pp inspect ФАЙЛ\n  i2pp connect ФАЙЛ\n  i2pp lookup ФАЙЛ ХЕШ\n  i2pp search ФАЙЛ ХЕШ\n  i2pp tunnel [-m ТЕКСТ] ФАЙЛ...\n  i2pp circle [-m ТЕКСТ] ФАЙЛ... -- ФАЙЛ...")
             return 2
         }
         try {
@@ -271,6 +190,7 @@ pub fn main() -> u8 {
                 .Inspect => inspect(args[1])?
                 .Connect => connect(args[1])?
                 .Tunnel(first) => tunnel(args[first..args.len()], if first == 3 { args[2] } else { "" })?
+                .Circle(first, dash) => circle(args[first..dash], args[dash + 1..args.len()], if first == 3 { args[2] } else { "" })?
                 .Lookup(key) => lookup(args[1], key)?
                 .Search(key) => search_command(args[1], key)?
             }

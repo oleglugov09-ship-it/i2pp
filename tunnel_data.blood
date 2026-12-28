@@ -1,21 +1,30 @@
-/// Данные во входящем туннеле: расшифровка сообщений от шлюза и сборка кусков.
+/// Данные в туннеле: слои шифра, нарезка сообщений на куски и сборка обратно.
 /// Формат: https://i2p.net/en/docs/specs/tunnel-message/
 ///
-/// Подписи у этих данных нет: шлюз видит и может изменить всё, что передаёт, а остальные узлы — испортить. Тайну содержимого в I2P хранит
-/// отдельный слой, garlic; его здесь ещё нет.
+/// Подписи у этих данных нет: шлюз входящего туннеля и выход исходящего видят и могут изменить всё, что
+/// передают, а остальные узлы — испортить. Тайну содержимого в I2P хранит отдельный слой, garlic; для своих сообщений мы
+/// его пока не применяем.
 namespace i2pp
 
 /// Шифр, который один узел накладывает на всё, что передаёт.
 struct Layer { data: Aes256, iv: Aes256 }
 
-/// Туннель к нам; данные входят через шлюз.
-pub struct InboundTunnel {
-    /// Номер, под которым туннель знает шлюз.
-    pub gateway_id: u32
-    /// Номер, под которым данные приходят нам.
+/// Туннель в любую сторону.
+pub struct Tunnel {
+    /// Номер, под которым туннель знает первый узел.
+    pub first_id: u32
+    /// Номер, под которым данные приходят нам. У исходящего туннеля не используется.
     our_id: u32
-    /// По слою на узел, начиная со шлюза.
+    /// По слою на узел, начиная с первого.
     layers: Vec<Layer>
+}
+
+/// Кому выход исходящего туннеля отдаёт сообщение.
+@derive(Copy)
+pub enum Delivery {
+    ToRouter([u8; 32])
+    /// Шлюз и номер туннеля у него.
+    ToTunnel([u8; 32], u32)
 }
 
 /// Кусок сообщения I2NP.
@@ -27,7 +36,7 @@ pub struct Assembler { waiting: Vec<Fragment> }
 /// Сообщение I2NP, целиком прошедшее туннель.
 pub struct TunnelMessage { pub kind: u8, pub id: u32, pub body: std.bytes.Bytes }
 
-priv const TUNNEL_DATA: u8 = 18
+pub const TUNNEL_DATA: u8 = 18
 priv const TUNNEL_GATEWAY: u8 = 19
 /// Сообщение с произвольным содержимым.
 pub const I2NP_DATA: u8 = 20
@@ -38,24 +47,99 @@ priv const MAX_FRAGMENTS: u64 = 64
 /// Больше кусков не храним: недосланные сообщения не должны занимать память вечно.
 priv const MAX_WAITING: u64 = 2 * MAX_FRAGMENTS
 
+/// Место под куски вместе с инструкциями: слой без суммы и нуля.
+priv const ROOM: u64 = LAYER - 5
+/// IV и заполнение для [[Tunnel.seal]].
+pub const SEAL_RANDOM: u64 = 16 + ROOM
+
+/// Сообщение I2NP с полным заголовком, каким оно ходит внутри туннелей: срок в миллисекундах, длина, байт суммы.
+pub fn full_message(kind: u8, message_id: u32, now_ms: u64, body: [u8]) -> std.bytes.Bytes requires body.len <= 60_000 {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(kind)
+    out.push_u32_be(message_id)
+    out.push_u64_be(now_ms + 10_000)
+    out.push_u16_be(body.len.to_u16())
+    out.push_byte(std.crypto.sha256(body)[0])
+    out.push_bytes(body)
+    out
+}
+
 /// Дописывает блок с просьбой к шлюзу передать по туннелю `gateway_id` сообщение с телом `body`.
 pub fn put_gateway(gateway_id: u32, kind: u8, message_id: u32, now_ms: u64, body: [u8], mut out: std.bytes.Bytes)
     requires body.len <= 60_000 {
     let wrapped = std.bytes.Bytes.new()
     wrapped.push_u32_be(gateway_id)
     wrapped.push_u16_be((body.len + 16).to_u16())
-    // Внутри туннеля заголовок I2NP полный: срок в миллисекундах, длина и байт контрольной суммы.
-    wrapped.push_byte(kind)
-    wrapped.push_u32_be(message_id)
-    wrapped.push_u64_be(now_ms + 10_000)
-    wrapped.push_u16_be(body.len.to_u16())
-    wrapped.push_byte(std.crypto.sha256(body)[0])
-    wrapped.push_bytes(body)
+    wrapped.push_bytes(full_message(kind, message_id, now_ms, body))
     put_i2np(TUNNEL_GATEWAY, message_id, now_ms / 1000 + 10, wrapped, mut out)
 }
 
+/// Режет сообщение на куски с инструкциями; каждый помещается в одно [[Tunnel.seal]].
+pub fn fragments(to: Delivery, message_id: u32, message: [u8]) -> Vec<std.bytes.Bytes> requires message.len <= 60_016 {
+    let first = std.bytes.Bytes.new()
+    let (flag, hash) = match to {
+        .ToRouter(hash) => (0x40u8, hash)
+        .ToTunnel(hash, _) => (0x20u8, hash)
+    }
+    let whole = message.len + (if flag == 0x20 { 39 } else { 35 }) <= ROOM
+    first.push_byte(if whole { flag } else { flag | 0x08 })
+    if to is .ToTunnel(_, id) { first.push_u32_be(id) }
+    first.push_bytes(hash)
+    if !whole { first.push_u32_be(message_id) }
+    let sent = if whole { message.len } else { ROOM - first.len() - 2 }
+    first.push_u16_be(sent.to_u16())
+    first.push_bytes(message[0..sent])
+    let list: Vec<std.bytes.Bytes> = [move first]
+    while sent < message.len {
+        let size = std.num.min(message.len - sent, ROOM - 7)
+        let last = sent + size == message.len
+        let next = std.bytes.Bytes.new()
+        next.push_byte(0x80 | (list.len() << 1).to_u8() | (if last { 1 } else { 0 }))
+        next.push_u32_be(message_id)
+        next.push_u16_be(size.to_u16())
+        next.push_bytes(message[sent..sent + size])
+        list.push(move next)
+        sent += size
+    }
+    list
+}
+
+/// Снимает по слою на узел. Последний узел шифровал последним, поэтому идём с конца.
+///
+/// Для исходящего туннеля это же и запечатывание: узлы вернут слои на место, и у выхода окажется исходный текст.
+fn Tunnel.peel(t: Tunnel, mut iv: [u8; 16], mut data: [u8; 1008]) {
+    for n in 1..=t.layers.len() {
+        let layer = t.layers[t.layers.len() - n]
+        // IV шифруется до и после данных, чтобы узлы, сговорившись, не узнали по нему сообщение.
+        layer.iv.decrypt(mut iv)
+        let chain = iv
+        layer.data.cbc_decrypt(mut chain, mut data)
+        layer.iv.decrypt(mut iv)
+    }
+}
+
+/// Тело TunnelData с кусками `payload` для первого узла исходящего туннеля. `random` — свежие случайные байты.
+pub fn Tunnel.seal(t: Tunnel, payload: [u8], random: [u8]) -> std.bytes.Bytes
+    requires payload.len <= ROOM && random.len == SEAL_RANDOM {
+    let iv: [u8; 16] = [0; 16]
+    for i in 0..16 { iv[i] = random[i] }
+    let sum = sha256_2(payload, iv)
+    let data: [u8; 1008] = [0; 1008]
+    for i in 0..4 { data[i] = sum[i] }
+    let zero = LAYER - 1 - payload.len
+    // Заполнение без нулей: первый ноль отмечает начало кусков.
+    for i in 4..zero { data[i] = std.num.max(random[12 + i], 1) }
+    for i in 0..payload.len { data[zero + 1 + i] = payload[i] }
+    t.peel(mut iv, mut data)
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(t.first_id)
+    out.push_bytes(iv)
+    out.push_bytes(data)
+    out
+}
+
 /// Снимает слои шифра с блока `b` кадра `d` и возвращает инструкции с кусками; `.None`, если блок не из этого туннеля.
-fn InboundTunnel.open(t: InboundTunnel, d: [u8], b: Block) -> Option<std.bytes.Bytes> fails { Malformed } {
+fn Tunnel.open(t: Tunnel, d: [u8], b: Block) -> Option<std.bytes.Bytes> fails { Malformed } {
     if b.kind != BLOCK_I2NP { return .None }
     let r = Reader { at: b.from, end: b.to }
     let kind = r.byte(d)?
@@ -71,15 +155,7 @@ fn InboundTunnel.open(t: InboundTunnel, d: [u8], b: Block) -> Option<std.bytes.B
     for i in 0..16 { iv[i] = d[iv_at + i] }
     let plain: [u8; 1008] = [0; 1008]
     for i in 0..LAYER { plain[i] = d[at + i] }
-    // Последний узел шифровал последним, поэтому снимаем с конца.
-    for n in 1..=t.layers.len() {
-        let layer = t.layers[t.layers.len() - n]
-        // IV шифруется до и после данных, чтобы узлы, сговорившись, не узнали по нему сообщение.
-        layer.iv.decrypt(mut iv)
-        let chain = iv
-        layer.data.cbc_decrypt(mut chain, mut plain)
-        layer.iv.decrypt(mut iv)
-    }
+    t.peel(mut iv, mut plain)
 
     // Четыре байта суммы, ненулевое заполнение, ноль, полезная часть.
     let from: u64 = 4
@@ -156,7 +232,7 @@ fn parse_message(d: [u8]) -> TunnelMessage fails { Malformed } {
 }
 
 /// Сообщения, которые завершил блок `b` кадра `d`.
-pub fn InboundTunnel.receive(t: InboundTunnel, mut a: Assembler, d: [u8], b: Block) -> Vec<TunnelMessage> fails { Malformed } {
+pub fn Tunnel.receive(t: Tunnel, mut a: Assembler, d: [u8], b: Block) -> Vec<TunnelMessage> fails { Malformed } {
     let done: Vec<TunnelMessage> = []
     if t.open(d, b)? is .Some(payload) {
         for f in parse_fragments(payload)? {

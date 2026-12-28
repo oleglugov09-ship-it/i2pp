@@ -1,0 +1,176 @@
+/// Команды `tunnel` и `circle`: туннели через роутеры, чьи визитки лежат в файлах.
+namespace i2pp
+
+/// Больше в одно сообщение I2NP с запасом не поместится.
+pub const MAX_TEXT: u64 = 59_000
+
+/// Роутеры для туннелей. Повторять их нельзя: узел, стоящий в двух местах, видит больше, чем должен.
+priv struct Party { infos: Vec<RouterInfo>, hops: Vec<Hop> }
+
+/// Читает визитки. `.None` — роутеры не подходят, причина уже напечатана.
+fn read_party(paths: [str]) -> Option<Party> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Malformed, ConnectError } {
+    let infos: Vec<RouterInfo> = []
+    let hops: Vec<Hop> = []
+    for path in paths {
+        let info = parse_router_info(std.sys.Fs.read(path)?)?
+        if info.signature != Signature.Valid { fail .Unsigned }
+        let .Some(key) = info.encryption_key else {
+            std.sys.Stdio.eprintln("У роутера старый ключ ElGamal, туннели через такие не строим")
+            return .None
+        }
+        for h in hops {
+            if h.hash == info.hash {
+                std.sys.Stdio.eprintln("Роутер встречается дважды")
+                return .None
+            }
+        }
+        hops.push(Hop { hash: info.hash, key })
+        infos.push(move info)
+    }
+    .Some(Party { infos: move infos, hops: move hops })
+}
+
+/// Тело сообщения Data: длина и содержимое.
+fn data_body(text: str) -> std.bytes.Bytes requires text.len() <= MAX_TEXT {
+    let body = std.bytes.Bytes.new()
+    body.push_u32_be(text.len().to_u32())
+    body.push_str(text)
+    body
+}
+
+/// Согласились ли все; если нет, печатает, кто и почему.
+fn agreed(name: str, answer: Option<BuildAnswer>) -> bool needs { std.sys.Stdio } {
+    match answer {
+        .Some(.Accepted) => return true
+        .Some(.Rejected(i, code)) => std.sys.Stdio.eprintln("$name: узел ${i + 1} отказался, код $code")
+        .None => std.sys.Stdio.eprintln("$name: ответа на просьбу нет")
+    }
+    false
+}
+
+/// Печатает `text`, если пришло то, что отправляли.
+fn arrived(got: Option<TunnelMessage>, body: std.bytes.Bytes, text: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(m) = got else {
+        std.sys.Stdio.eprintln("Сообщение по туннелю не пришло")
+        return 1
+    }
+    if m.kind != I2NP_DATA || m.body.view_of() != body.view_of() {
+        std.sys.Stdio.eprintln("По туннелю пришло не то, что отправили")
+        return 1
+    }
+    std.sys.Stdio.write_out("Пришло: $text\n")?
+    0
+}
+
+/// Строит туннель через роутеры из файлов `paths` и, если `text` не пуст, проводит его по туннелю к нам.
+fn tunnel(paths: [str], text: str) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno, Malformed, ConnectError } requires paths.len >= 1 && paths.len <= MAX_HOPS {
+    let .Some(party) = read_party(paths)? else { return 1 }
+    let infos = party.infos
+    let hops = party.hops
+
+    // Шлюзу отправляем, от последнего узла получаем. Входящих соединений у нас нет, поэтому к последнему подключаемся
+    // заранее и под тем же именем: увидев открытое соединение, он воспользуется им.
+    let (gate_at, gate_peer) = ntcp2_peer(infos[0])?
+    let router = new_router(gate_peer.net_id)?
+    let gate = std.sys.Net.connect(gate_at, .Some(CONNECT_TIMEOUT))?
+    defer std.sys.Net.close_quiet(move gate)
+    let links: Vec<Link> = [Link.open_as(gate, move gate_peer, router)?]
+    if hops.len() == 1 { return converse(mut links, gate, gate, hops, router.hash(), text)? }
+
+    let (end_at, end_peer) = ntcp2_peer(infos[infos.len() - 1])?
+    let end = std.sys.Net.connect(end_at, .Some(CONNECT_TIMEOUT))?
+    defer std.sys.Net.close_quiet(move end)
+    links.push(Link.open_as(end, move end_peer, router)?)
+    converse(mut links, gate, end, hops, router.hash(), text)?
+}
+
+/// Просит построить туннель и проводит по нему `text`. `gate` ведёт к шлюзу, первой из `links`; `end` — к последнему
+/// узлу, последней из них. У туннеля из одного узла это одно соединение.
+fn converse(mut links: Vec<Link>, gate: std.os.Fd, end: std.os.Fd, hops: [Hop], us: [u8; 32], text: str) -> u8
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno, Malformed, ConnectError }
+    requires links.len() >= 1 && hops.len >= 1 && hops.len <= MAX_HOPS && text.len() <= MAX_TEXT {
+    let last = links.len() - 1
+    let (request, ask) = ask_tunnel(hops, .ToUs(us))?
+    links[0].send_message(gate, SHORT_TUNNEL_BUILD, request.ask_id, ask)?
+    if !agreed("Туннель", links[last].built(end, request)?) { return 1 }
+    std.sys.Stdio.write_out("Туннель построен\n")?
+    for h in hops { std.sys.Stdio.write_out("  ${i2p_base64(h.hash)}\n")? }
+    std.sys.Stdio.write_out("Номер:  ${request.tunnel.first_id}\n")?
+
+    let result: u8 = 0
+    if !text.is_empty() {
+        let body = data_body(text)
+        let (id, message) = through_gateway(request.tunnel, body)?
+        links[0].send(gate, message)?
+        result = arrived(links[last].delivered(end, request.tunnel, .Id(id))?, body, text)?
+    }
+    links[last].bye(end)
+    if last > 0 { links[0].bye(gate) }
+    result
+}
+
+/// Строит исходящий туннель через `out_paths` и входящий через `in_paths` и проводит `text` по кругу.
+///
+/// Наш адрес видят только соседи: первый узел исходящего туннеля и последний узел входящего. Шлюз входящего получает
+/// просьбу и сообщения от выхода исходящего и нас не видит.
+fn circle(out_paths: [str], in_paths: [str], text: str) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno, Malformed, ConnectError }
+    requires out_paths.len >= 1 && out_paths.len <= MAX_HOPS && in_paths.len >= 1 && in_paths.len <= MAX_HOPS && text.len() <= MAX_TEXT {
+    let paths: Vec<str> = []
+    for p in out_paths { paths.push(p.clone()) }
+    for p in in_paths { paths.push(p.clone()) }
+    let .Some(party) = read_party(paths)? else { return 1 }
+    let all = party.hops
+    let outward = all[0..out_paths.len]
+    let inward = all[out_paths.len..all.len()]
+    let gateway = inward[0].hash
+    let neighbour = inward[inward.len - 1]
+
+    let (near_at, near_peer) = ntcp2_peer(party.infos[0])?
+    let (far_at, far_peer) = ntcp2_peer(party.infos[all.len() - 1])?
+    let router = new_router(near_peer.net_id)?
+    let near_fd = std.sys.Net.connect(near_at, .Some(CONNECT_TIMEOUT))?
+    defer std.sys.Net.close_quiet(move near_fd)
+    let near = Link.open_as(near_fd, move near_peer, router)?
+    let far_fd = std.sys.Net.connect(far_at, .Some(CONNECT_TIMEOUT))?
+    defer std.sys.Net.close_quiet(move far_fd)
+    let far = Link.open_as(far_fd, move far_peer, router)?
+
+    // Ответ исходящего туннеля должен куда-то прийти, поэтому сначала временный входящий из одного соседа.
+    let (first, first_ask) = ask_tunnel([neighbour], .ToUs(router.hash()))?
+    far.send_message(far_fd, SHORT_TUNNEL_BUILD, first.ask_id, first_ask)?
+    if !agreed("Временный туннель", far.built(far_fd, first)?) { return 1 }
+
+    let (exit, exit_ask) = ask_tunnel(outward, .Outward(neighbour.hash, first.tunnel.first_id))?
+    near.send_message(near_fd, SHORT_TUNNEL_BUILD, exit.ask_id, exit_ask)?
+    let .Some(tag) = exit.tag() else { return 1 }
+    let exit_answer: Option<BuildAnswer> = match far.delivered(far_fd, first.tunnel, .Tag(tag))? {
+        .Some(m) => try { exit.answer_in_envelope(m)? } catch {
+            Malformed { at } => fail Malformed { at }
+            _ => fail .Refused("ответ исходящего туннеля", .NotAuthentic)
+        }
+        .None => .None
+    }
+    if !agreed("Исходящий туннель", exit_answer) { return 1 }
+    std.sys.Stdio.write_out("Исходящий туннель построен, номер ${exit.tunnel.first_id}\n")?
+
+    let (entry, entry_ask) = ask_tunnel(inward, .ToUs(router.hash()))?
+    near.send_through(near_fd, exit.tunnel, .ToRouter(gateway), SHORT_TUNNEL_BUILD, entry.ask_id, entry_ask)?
+    if !agreed("Входящий туннель", far.built(far_fd, entry)?) { return 1 }
+    std.sys.Stdio.write_out("Входящий туннель построен, номер ${entry.tunnel.first_id}\n")?
+
+    let result: u8 = 0
+    if !text.is_empty() {
+        let body = data_body(text)
+        let id = random_id()?
+        near.send_through(near_fd, exit.tunnel, .ToTunnel(gateway, entry.tunnel.first_id), I2NP_DATA, id, body)?
+        result = arrived(far.delivered(far_fd, entry.tunnel, .Id(id))?, body, text)?
+    }
+    near.bye(near_fd)
+    far.bye(far_fd)
+    result
+}

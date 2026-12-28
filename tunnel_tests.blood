@@ -19,7 +19,9 @@ priv fn send() -> Sent fails { Ntcp2Error } {
         Hop { hash: [11; 32], key: std.crypto.x25519_public([5; 32]) },
     ]
     let message = std.bytes.Bytes.new()
-    let request = BuildRequest.new(hops, [2; 32], random, 1700000000000, mut message)?
+    let body = std.bytes.Bytes.new()
+    let request = BuildRequest.new(hops, .ToUs([2; 32]), random, 1700000000000, mut body)?
+    put_i2np(SHORT_TUNNEL_BUILD, request.ask_id, 1700000010, body, mut message)
     Sent { request: move request, message: move message }
 }
 
@@ -38,7 +40,7 @@ test "three-hop build request matches the reference byte for byte" {
     let sent = send()?
     assert sent.message.len() == 885
     assert std.enc.hex_32(std.crypto.sha256(sent.message)) == "b51670c826e94a79ae297fde5aefff017c165b2f71cf898da9c74d4ea477e272"
-    assert sent.request.tunnel.gateway_id == 943670861
+    assert sent.request.tunnel.first_id == 943670861
 }
 
 test "consent of all and refusal of one are told apart" {

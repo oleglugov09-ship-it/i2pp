@@ -1,11 +1,9 @@
-/// Построение входящего туннеля: цепочка роутеров, последний шлёт данные нам.
+/// Построение туннеля: цепочка роутеров, входящая ведёт к нам, исходящая — от нас.
 /// Формат: https://i2p.net/en/docs/specs/tunnel-creation-ecies/ (короткие записи)
 ///
 /// Каждый узел читает только свою запись: в ней его номер туннеля и следующий узел. Кто стоит через одного от него
-/// и кто хозяин туннеля, в ней не сказано. Просьба идёт по самой цепочке и приходит к нам уже ответом.
-///
-/// Анонимности это ещё не даёт: просим мы шлюз напрямую и напрямую же соединяемся с последним узлом, так что оба видят
-/// наш адрес. В настоящей I2P просьбу отправляют через исходящий туннель.
+/// и кто хозяин туннеля, в ней не сказано. Просьба идёт по самой цепочке и возвращается к нам уже ответом: из
+/// входящего туннеля напрямую, из исходящего — через какой-нибудь готовый входящий.
 namespace i2pp
 
 /// Роутер, которого зовём в туннель.
@@ -19,6 +17,19 @@ pub enum BuildAnswer {
     Rejected(u64, u8)
 }
 
+/// Куда последний узел передаёт дальше.
+@derive(Copy)
+pub enum End {
+    /// Входящий туннель: данные нам, роутеру с этим хешем.
+    ToUs([u8; 32])
+    /// Исходящий: данные куда укажем, а ответ на просьбу — в туннель с этим номером у этого шлюза.
+    Outward([u8; 32], u32)
+}
+
+/// Конверт, в котором последний узел исходящего туннеля шлёт ответ: чужой шлюз не должен узнать, что внутри.
+@derive(Copy)
+struct Envelope { key: [u8; 32], tag: [u8; 8] }
+
 /// Всё, что нужно, чтобы прочитать ответ одного узла.
 struct Expected {
     /// Отпечаток записи: ответ привязан к нему.
@@ -30,12 +41,20 @@ struct Expected {
 /// Отправленный запрос.
 pub struct BuildRequest {
     expected: Vec<Expected>
+    /// Номер, с которым просьбу получает первый узел.
+    pub ask_id: u32
     message_id: u32
+    /// Только у исходящего туннеля.
+    envelope: Option<Envelope>
     /// Туннель заработает, только если согласятся все.
-    pub tunnel: InboundTunnel
+    pub tunnel: Tunnel
 }
 
-priv const SHORT_TUNNEL_BUILD: u8 = 25
+pub const SHORT_TUNNEL_BUILD: u8 = 25
+priv const OUTBOUND_BUILD_REPLY: u8 = 26
+priv const GARLIC: u8 = 11
+/// Вид блока «зубчик» внутри конверта.
+priv const BLOCK_CLOVE: u8 = 11
 priv const RECORD: u64 = 218
 /// Записей всегда четыре: по их числу узел не должен узнать длину туннеля. Лишние — случайные байты.
 priv const RECORDS: u64 = 4
@@ -47,9 +66,9 @@ priv const HOP_RANDOM: u64 = 32 + 4 + 4 + PADDING
 /// Записи, узлы, наш номер туннеля, номер ответа, перестановка.
 pub const BUILD_RANDOM: u64 = RECORDS * RECORD + RECORDS * HOP_RANDOM + 4 + 4 + RECORDS
 
-/// Дописывает в `out` блок для первого из `hops` с просьбой построить туннель к `our_hash`.
+/// Дописывает в `out` тело сообщения ShortTunnelBuild для первого из `hops`.
 /// `random` — свежие случайные байты, только на один раз.
-pub fn BuildRequest.new(hops: [Hop], our_hash: [u8; 32], random: [u8], now_ms: u64, mut out: std.bytes.Bytes) -> BuildRequest
+pub fn BuildRequest.new(hops: [Hop], end: End, random: [u8], now_ms: u64, mut out: std.bytes.Bytes) -> BuildRequest
     fails { Ntcp2Error } requires hops.len >= 1 && hops.len <= MAX_HOPS && random.len == BUILD_RANDOM {
     let ends = RECORDS * (RECORD + HOP_RANDOM)
     // Нулевые номера запрещены.
@@ -67,6 +86,12 @@ pub fn BuildRequest.new(hops: [Hop], our_hash: [u8; 32], random: [u8], now_ms: u
     let body = std.bytes.Bytes.new()
     body.push_byte(RECORDS.to_u8())
     body.push_bytes(random[0..RECORDS * RECORD])
+    let (end_hash, end_id) = match end {
+        .ToUs(hash) => (hash, our_id)
+        .Outward(hash, id) => (hash, id)
+    }
+    let outward = end is .Outward(_, _)
+    let envelope: Option<Envelope> = .None
     let expected: Vec<Expected> = []
     let layers: Vec<Layer> = []
     for i in 0..hops.len {
@@ -75,10 +100,10 @@ pub fn BuildRequest.new(hops: [Hop], our_hash: [u8; 32], random: [u8], now_ms: u
         let last = i + 1 == hops.len
         let plain = std.bytes.Bytes.new()
         plain.push_u32_be(std.bytes.load_u32_be(random, own + 32) | 1)
-        plain.push_u32_be(if last { our_id } else { std.bytes.load_u32_be(random, next + 32) | 1 })
-        plain.push_bytes(if last { our_hash } else { hops[i + 1].hash })
-        // Бит 7: быть входным шлюзом и принимать сообщения от кого угодно.
-        plain.push_byte(if i == 0 { 0x80 } else { 0 })
+        plain.push_u32_be(if last { end_id } else { std.bytes.load_u32_be(random, next + 32) | 1 })
+        plain.push_bytes(if last { end_hash } else { hops[i + 1].hash })
+        // Бит 7: быть входным шлюзом и принимать сообщения от кого угодно. Бит 6: быть выходом и слать кому угодно.
+        plain.push_byte(if i == 0 && !outward { 0x80 } else if last && outward { 0x40 } else { 0 })
         plain.push_u16_be(0)
         // Шифр слоя: AES.
         plain.push_byte(0)
@@ -107,12 +132,26 @@ pub fn BuildRequest.new(hops: [Hop], our_hash: [u8; 32], random: [u8], now_ms: u
 
         let (ck, reply_key) = hkdf_2(noise.ck, b"", b"SMTunnelReplyKey")
         let (iv_key, layer_key) = hkdf_2(ck, b"", b"SMTunnelLayerKey")
+        if last && outward {
+            // У выхода цепочка ключей длиннее.
+            let (ck, exit_iv_key) = hkdf_2(iv_key, b"", b"TunnelLayerIVKey")
+            let (tag, key) = hkdf_2(ck, b"", b"RGarlicKeyAndTag")
+            iv_key = exit_iv_key
+            let short: [u8; 8] = [0; 8]
+            for n in 0..8 { short[n] = tag[n] }
+            envelope = .Some(Envelope { key, tag: short })
+        }
         expected.push(Expected { h: noise.h, reply_key, slot })
         layers.push(Layer { data: Aes256.new(layer_key), iv: Aes256.new(iv_key) })
     }
-    put_i2np(SHORT_TUNNEL_BUILD, std.bytes.load_u32_be(random, RECORDS * RECORD + 36), now_ms / 1000 + 10, body, mut out)
-    let gateway_id = std.bytes.load_u32_be(random, RECORDS * RECORD + 32) | 1
-    BuildRequest { expected: move expected, message_id: answer_id, tunnel: InboundTunnel { gateway_id, our_id, layers: move layers } }
+    out.push_bytes(body)
+    BuildRequest {
+        expected: move expected,
+        ask_id: std.bytes.load_u32_be(random, RECORDS * RECORD + 36),
+        message_id: answer_id,
+        envelope: move envelope,
+        tunnel: Tunnel { first_id: std.bytes.load_u32_be(random, RECORDS * RECORD + 32) | 1, our_id, layers: move layers },
+    }
 }
 
 /// Поток ChaCha20, который узел накладывает на чужую запись в месте `slot`. Повторное наложение его снимает.
@@ -124,15 +163,53 @@ fn Expected.mask(e: Expected, slot: u64, record: [u8]) -> std.bytes.Bytes fails 
     out
 }
 
-/// Ответ всей цепочки в блоке `b` кадра `d`; `.None`, если блок о другом.
-/// Подделать согласие узла может только он сам: ключ ответа выводится из общего с ним секрета.
+/// Ответ входящей цепочки в блоке `b` кадра `d`; `.None`, если блок о другом.
 pub fn BuildRequest.answer(r: BuildRequest, d: [u8], b: Block) -> Option<BuildAnswer> fails { Malformed, Ntcp2Error } {
     if b.kind != BLOCK_I2NP { return .None }
-    let at = Reader { at: b.from, end: b.to }
+    r.read_answer(d, SHORT_TUNNEL_BUILD, Reader { at: b.from, end: b.to })?
+}
+
+/// Метка, по которой узнаём ответ исходящей цепочки.
+pub fn BuildRequest.tag(r: BuildRequest) -> Option<[u8; 8]> {
+    match r.envelope {
+        .Some(e) => .Some(e.tag)
+        .None => .None
+    }
+}
+
+/// Ответ исходящей цепочки в сообщении `m`, пришедшем по входящему туннелю; `.None`, если оно о другом.
+pub fn BuildRequest.answer_in_envelope(r: BuildRequest, m: TunnelMessage) -> Option<BuildAnswer> fails { Malformed, Ntcp2Error } {
+    let .Some(e) = r.envelope else { return .None }
+    if garlic_tag(m) != .Some(e.tag) { return .None }
+    let plain = aead_open(e.key, 0, e.tag, m.body.view_range(12, m.body.len()))?
+    for b in parse_blocks(plain)? {
+        if b.kind != BLOCK_CLOVE { continue }
+        let at = Reader { at: b.from, end: b.to }
+        // Флаги доставки: ноль значит «тебе самому».
+        if at.byte(plain)? != 0 { continue }
+        let answer = r.read_answer(plain, OUTBOUND_BUILD_REPLY, at)?
+        if answer is .Some(_) { return answer }
+    }
+    .None
+}
+
+/// Метка сообщения Garlic: первые восемь байт после длины.
+fn garlic_tag(m: TunnelMessage) -> Option<[u8; 8]> {
+    if m.kind != GARLIC || m.body.len() < 12 { return .None }
+    if std.bytes.load_u32_be(m.body, 0).to_u64() + 4 != m.body.len() { return .None }
+    let tag: [u8; 8] = [0; 8]
+    for i in 0..8 { tag[i] = m.body.byte(4 + i) }
+    .Some(tag)
+}
+
+/// Читает короткий заголовок I2NP и записи узлов.
+/// Подделать согласие узла может только он сам: ключ ответа выводится из общего с ним секрета.
+fn BuildRequest.read_answer(r: BuildRequest, d: [u8], wanted: u8, start: Reader) -> Option<BuildAnswer> fails { Malformed, Ntcp2Error } {
+    let at = Reader { at: start.at, end: start.end }
     let kind = at.byte(d)?
     let id = at.take(4)?
     at.take(4)?
-    if kind != SHORT_TUNNEL_BUILD || std.bytes.load_u32_be(d, id) != r.message_id { return .None }
+    if kind != wanted || std.bytes.load_u32_be(d, id) != r.message_id { return .None }
     let body = at.take(BODY)?
     if at.at != at.end || d[body].to_u64() != RECORDS { fail Malformed { at: body } }
     for i in 0..r.expected.len() {

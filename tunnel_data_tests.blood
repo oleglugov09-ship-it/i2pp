@@ -77,3 +77,35 @@ test "instructions we do not support are refused" {
         assert (try parse_fragments(d)) is .Err(_)
     }
 }
+
+/// Куски, как их прочтёт выход туннеля: убираем адрес доставки и собираем обычной сборкой.
+priv fn reassemble(list: [std.bytes.Bytes], address: u64) -> Option<std.bytes.Bytes> fails { Malformed } {
+    let a = Assembler { waiting: [] }
+    let whole: Option<std.bytes.Bytes> = .None
+    for i in 0..list.len {
+        let piece = std.bytes.Bytes.new()
+        if i == 0 {
+            piece.push_byte(list[0].byte(0) & 0x08)
+            piece.push_bytes(list[0].view_range(1 + address, list[0].len()))
+        } else { piece.push_bytes(list[i]) }
+        for f in parse_fragments(piece)? { whole = a.add(f.clone()) }
+    }
+    whole
+}
+
+test "messages of any size are cut to fit and come back whole" {
+    let hash: [u8; 32] = [7; 32]
+    for size in [1u64, 963, 964, 965, 967, 968, 969, 1959, 1960, 1961, 1962, 5000, 60_016] {
+        let message = std.bytes.Bytes.new()
+        for i in 0..size { message.push_byte((i * 7 % 251).to_u8()) }
+        for way in 0..2 {
+            let list = fragments(if way == 0 { Delivery.ToRouter(hash) } else { Delivery.ToTunnel(hash, 9) }, 5, message)
+            for f in list { assert f.len() <= ROOM }
+            // Все куски, кроме последнего, заполнены до конца.
+            for i in 0..list.len() - 1 { assert list[i].len() == ROOM }
+            assert list.len() <= MAX_FRAGMENTS
+            let .Some(back) = reassemble(list, if way == 0 { 32 } else { 36 })? else { fail std.Malformed { at: size } }
+            assert back.view_of() == message.view_of()
+        }
+    }
+}

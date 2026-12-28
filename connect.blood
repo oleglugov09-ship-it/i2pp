@@ -151,7 +151,7 @@ pub fn Link.bye(mut link: Link, fd: std.os.Fd) needs { std.sys.Net } {
 pub fn Link.lookup(mut link: Link, fd: std.os.Fd, key: [u8; 32]) -> Option<Answer>
     needs { std.sys.Net, std.sys.Clock, std.sys.Random }
     fails { ConnectError, Malformed, std.sys.IoError, std.os.Errno } {
-    let message_id = std.bytes.load_u32_be(std.sys.Random.bytes(4)?, 0)
+    let message_id = random_id()?
     let request = std.bytes.Bytes.new()
     put_lookup(key, link.our_hash, message_id, now_ms() / 1000 + 10, mut request)
     link.send(fd, request)?
@@ -168,15 +168,39 @@ pub fn Link.lookup(mut link: Link, fd: std.os.Fd, key: [u8; 32]) -> Option<Answe
     .None
 }
 
-/// Просьба к `hops` построить туннель к `our_hash` и блок, который надо отправить первому из них.
-pub fn ask_tunnel(hops: [Hop], our_hash: [u8; 32]) -> (BuildRequest, std.bytes.Bytes)
+fn random_id() -> u32 needs { std.sys.Random } fails { std.os.Errno } { std.bytes.load_u32_be(std.sys.Random.bytes(4)?, 0) }
+
+/// Просьба к `hops` построить туннель и тело сообщения для первого из них.
+pub fn ask_tunnel(hops: [Hop], end: End) -> (BuildRequest, std.bytes.Bytes)
     needs { std.sys.Clock, std.sys.Random } fails { ConnectError, std.os.Errno } requires hops.len >= 1 && hops.len <= MAX_HOPS {
     let out = std.bytes.Bytes.new()
-    match (try BuildRequest.new(hops, our_hash, std.sys.Random.bytes(BUILD_RANDOM)?, now_ms(), mut out)) {
+    match (try BuildRequest.new(hops, end, std.sys.Random.bytes(BUILD_RANDOM)?, now_ms(), mut out)) {
         .Ok(request) => (request, out)
         .Err(e) => fail .Refused("просьба о туннеле", e)
     }
 }
+
+/// Отправляет собеседнику одно сообщение I2NP.
+pub fn Link.send_message(mut link: Link, fd: std.os.Fd, kind: u8, message_id: u32, body: [u8])
+    needs { std.sys.Net, std.sys.Clock } fails { ConnectError, std.sys.IoError } requires body.len <= 60_100 {
+    let out = std.bytes.Bytes.new()
+    put_i2np(kind, message_id, now_ms() / 1000 + 10, body, mut out)
+    link.send(fd, out)?
+}
+
+/// Отправляет сообщение через исходящий туннель `tunnel`; `link` ведёт к его первому узлу.
+pub fn Link.send_through(mut link: Link, fd: std.os.Fd, tunnel: Tunnel, to: Delivery, kind: u8, message_id: u32, body: [u8])
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { ConnectError, std.sys.IoError, std.os.Errno } requires body.len <= 60_000 {
+    for payload in fragments(to, message_id, full_message(kind, message_id, now_ms(), body)) {
+        let data = tunnel.seal(payload, std.sys.Random.bytes(SEAL_RANDOM)?)
+        link.send_message(fd, TUNNEL_DATA, random_id()?, data)?
+    }
+}
+
+/// Чего ждём из туннеля.
+@derive(Copy)
+pub enum Awaited { Id(u32), Tag([u8; 8]) }
 
 /// Ждёт ответ на просьбу о туннеле от последнего узла. `.None` — ответа не было.
 pub fn Link.built(mut link: Link, fd: std.os.Fd, request: BuildRequest) -> Option<BuildAnswer>
@@ -199,16 +223,16 @@ pub fn Link.built(mut link: Link, fd: std.os.Fd, request: BuildRequest) -> Optio
 }
 
 /// Просьба к шлюзу передать `body` по туннелю и номер, под которым сообщение придёт.
-pub fn through_gateway(tunnel: InboundTunnel, body: [u8]) -> (u32, std.bytes.Bytes)
+pub fn through_gateway(tunnel: Tunnel, body: [u8]) -> (u32, std.bytes.Bytes)
     needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } requires body.len <= 60_000 {
-    let message_id = std.bytes.load_u32_be(std.sys.Random.bytes(4)?, 0)
+    let message_id = random_id()?
     let out = std.bytes.Bytes.new()
-    put_gateway(tunnel.gateway_id, I2NP_DATA, message_id, now_ms(), body, mut out)
+    put_gateway(tunnel.first_id, I2NP_DATA, message_id, now_ms(), body, mut out)
     (message_id, out)
 }
 
-/// Ждёт от последнего узла сообщение `message_id`. `.None` — не дождались.
-pub fn Link.delivered(mut link: Link, fd: std.os.Fd, tunnel: InboundTunnel, message_id: u32) -> Option<TunnelMessage>
+/// Ждёт от последнего узла входящего туннеля нужное сообщение. `.None` — не дождались.
+pub fn Link.delivered(mut link: Link, fd: std.os.Fd, tunnel: Tunnel, what: Awaited) -> Option<TunnelMessage>
     needs { std.sys.Net, std.sys.Clock } fails { ConnectError, Malformed } {
     let assembler = Assembler { waiting: [] }
     let start = std.sys.Clock.now()
@@ -217,7 +241,11 @@ pub fn Link.delivered(mut link: Link, fd: std.os.Fd, tunnel: InboundTunnel, mess
         for b in parse_blocks(frame)? {
             if b.kind == 4 { return .None }
             for m in tunnel.receive(mut assembler, frame, b)? {
-                if m.id == message_id && m.kind == I2NP_DATA { return .Some(m.clone()) }
+                let ours = match what {
+                    .Id(id) => m.id == id
+                    .Tag(tag) => garlic_tag(m) == .Some(tag)
+                }
+                if ours { return .Some(m.clone()) }
             }
         }
     }
