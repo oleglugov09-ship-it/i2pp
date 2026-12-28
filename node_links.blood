@@ -1,0 +1,325 @@
+/// Соединения ноды с роутерами: кто позвонит первым, неважно, дальше стороны равны.
+namespace i2pp
+
+struct Peer {
+    id: u64
+    fd: i32
+    wire: Wire
+    /// Имя собеседника. Пока он не доказал его, известно только нам, если звонили мы.
+    hash: Option<[u8; 32]>
+    /// Соединение TCP ещё не установлено.
+    connecting: bool
+    /// Рукопожатие сорвалось. Молчим до тайм-аута: ответ подсказал бы прохожему, что здесь I2P.
+    dead: bool
+    open: bool
+    /// Блоки, ждущие конца рукопожатия.
+    waiting: Vec<std.bytes.Bytes>
+    born_ms: u64
+    heard_ms: u64
+    used_ms: u64
+    /// Сколько из `wire.outbox` уже ушло и ждём ли места в сокете.
+    sent: u64
+    blocked: bool
+}
+
+/// Сообщение роутеру, визитку которого ещё ищем.
+struct Parked { to: [u8; 32], block: std.bytes.Bytes, until_ms: u64 }
+
+priv const MAX_PEERS: u64 = 256
+/// Столько незаконченных чужих рукопожатий терпим сразу.
+priv const MAX_GREETING: u64 = 32
+priv const MAX_PARKED: u64 = 256
+priv const MAX_WAITING_BLOCKS: u64 = 128
+/// Собеседник не успевает читать: новое ему выбрасываем, потоки дошлют.
+priv const MAX_OUTBOX: u64 = 4 * 1024 * 1024
+priv const HANDSHAKE_MS: u64 = 8000
+priv const IDLE_LINK_MS: u64 = 10 * 60_000
+priv const BLOCK_ROUTER_INFO: u8 = 2
+priv const BLOCK_BYE: u8 = 4
+
+/// Отправляет роутеру `to` сообщение: по открытому соединению, по новому или после поиска визитки.
+fn Node.send_to(mut n: Node, to: [u8; 32], kind: u8, id: u32, body: [u8], now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.os.Errno } {
+    if body.len > 60_100 { return }
+    if to == n.us {
+        let copy = std.bytes.Bytes.new()
+        copy.push_bytes(body)
+        if n.loopback.len() < 1024 { n.loopback.push(Outgoing { to, kind, id, body: move copy }) }
+        return
+    }
+    let block = std.bytes.Bytes.with_capacity(body.len + 12)
+    put_i2np(kind, id, now / 1000 + 10, body, mut block)
+    n.send_block(to, move block, now)?
+}
+
+fn Node.send_block(mut n: Node, to: [u8; 32], move block: std.bytes.Bytes, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.os.Errno } {
+    let best: Option<u64> = .None
+    for i in 0..n.peers.len() {
+        if n.peers[i].dead || n.peers[i].hash != .Some(to) { continue }
+        if best is .Some(b) && n.peers[b].open && !n.peers[i].open { continue }
+        best = .Some(i)
+    }
+    if best is .None && n.connect_to(to, now)? { best = .Some(n.peers.len() - 1) }
+    let .Some(i) = best else {
+        if !n.netdb.has(to) && n.parked.len() < MAX_PARKED {
+            n.parked.push(Parked { to, block: move block, until_ms: now + 10_000 })
+            n.want(to, false, now)
+        }
+        return
+    }
+    n.peers[i].used_ms = now
+    if !n.peers[i].open {
+        if n.peers[i].waiting.len() < MAX_WAITING_BLOCKS { n.peers[i].waiting.push(move block) }
+    } else if n.peers[i].wire.outbox.len() < MAX_OUTBOX { let _: Option<()> = try n.peers[i].wire.send(block) }
+}
+
+fn Node.is_linked(n: Node, hash: [u8; 32]) -> bool {
+    for i in 0..n.peers.len() { if !n.peers[i].dead && n.peers[i].hash == .Some(hash) { return true } }
+    false
+}
+
+/// Начинает соединение. `false` — визитки нет, роутер под подозрением или мест больше нет.
+fn Node.connect_to(mut n: Node, hash: [u8; 32], now: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.os.Errno } {
+    let .Some(k) = n.netdb.find(hash) else { return false }
+    if n.netdb.is_avoided(hash, now) || n.peers.len() >= MAX_PEERS { return false }
+    let .Ok(info) = (try parse_router_info(n.netdb.list[k].raw)) else { return false }
+    let .Ok(both) = (try ntcp2_peer(info)) else { return false }
+    let (at, peer) = move both
+    let .Ok(w) = (try Wire.call(move peer, n.router, random_64()?, now / 1000)) else { return false }
+    let started: Option<(i32, bool)> = match (try std.sys.Net.connect_start(at)) {
+        .Ok(.Connected { fd }) => .Some((std.os.into_raw(move fd), false))
+        .Ok(.InProgress { fd }) => .Some((std.os.into_raw(move fd), true))
+        .Err(_) => .None
+    }
+    let .Some((fd, connecting)) = started else {
+        n.neighbour_lost(hash, now)
+        return false
+    }
+    n.add_peer(fd, move w, .Some(hash), connecting, now)
+}
+
+fn Node.add_peer(mut n: Node, fd: i32, move w: Wire, hash: Option<[u8; 32]>, connecting: bool, now: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll } {
+    let id = n.next_id
+    n.next_id += 1
+    let interest = if connecting { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    let watched: Option<()> = try std.sys.Poll.register(mut n.poll, fd, std.sys.Token { raw: id }, interest)
+    if watched is .None {
+        close_raw(fd)
+        return false
+    }
+    n.peers.push(Peer {
+        id, fd, wire: move w, hash, connecting, dead: false, open: false, waiting: [], born_ms: now, heard_ms: now, used_ms: now, sent: 0, blocked: false,
+    })
+    true
+}
+
+fn Node.accept_routers(mut n: Node, listener: i32, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.os.Errno } {
+    loop {
+        let .Some(fd) = accept_one(listener) else { return }
+        let greeting: u64 = 0
+        for p in n.peers { if !p.open { greeting += 1 } }
+        if n.peers.len() >= MAX_PEERS || greeting >= MAX_GREETING {
+            close_raw(fd)
+            continue
+        }
+        let door = Ntcp2Door { hash: n.us, static_key: n.router.static_key, iv: n.router.iv, net_id: n.cfg.net_id }
+        let _ = n.add_peer(fd, Wire.answer(door, random_64()?), .None, false, now)
+    }
+}
+
+fn accept_one(listener: i32) -> Option<i32> needs { std.sys.Net } {
+    let l = std.os.from_raw(listener)
+    let got: Option<i32> = match (try std.sys.Net.accept_nonblocking(l)) {
+        .Ok(fd) => .Some(std.os.into_raw(move fd))
+        .Err(_) => .None
+    }
+    let _ = std.os.into_raw(move l)
+    got
+}
+
+/// Читает из сокета: сколько пришло, `.Some(0)` — пока ничего, `.None` — соединения больше нет.
+fn read_raw(fd: i32, mut into: std.bytes.Bytes, max: u64) -> Option<u64> needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: Option<u64> = match (try std.sys.Net.recv_upto(f, mut into, max)) {
+        .Ok(0) => .None
+        .Ok(k) => .Some(k)
+        .Err(e) => if e.kind is .WouldBlock || e.is_interrupted() { .Some(0) } else { .None }
+    }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+/// Пишет в сокет `d` с места `from`; ответ такой же, как у [[read_raw]].
+fn write_raw(fd: i32, d: std.bytes.Bytes, from: u64) -> Option<u64> needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let put: Option<u64> = match (try std.sys.Net.send_from(f, d, from)) {
+        .Ok(k) => .Some(k)
+        .Err(e) => if e.kind is .WouldBlock || e.is_interrupted() { .Some(0) } else { .None }
+    }
+    let _ = std.os.into_raw(move f)
+    put
+}
+
+fn finish_connect(fd: i32) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let done: Option<()> = try std.sys.Net.connect_finish(f)
+    let _ = std.os.into_raw(move f)
+    done is .Some(_)
+}
+
+fn Node.on_peer(mut n: Node, i: u64, e: std.sys.PollEvent, now: u64)
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    if n.peers[i].connecting {
+        if !finish_connect(n.peers[i].fd) { return n.drop_peer(i, now) }
+        n.peers[i].connecting = false
+        n.peers[i].blocked = true
+        return
+    }
+    if !e.readable && !e.hangup && !e.error { return }
+    let got = read_raw(n.peers[i].fd, mut n.peers[i].wire.inbox, 65_536)
+    if got is .None { return n.drop_peer(i, now) }
+    if n.peers[i].dead {
+        n.peers[i].wire.inbox.clear()
+        return
+    }
+    n.peers[i].heard_ms = now
+    // Разбор может добавить соединения в конец списка, но не убрать: номер `i` остаётся верным.
+    loop {
+        let .Ok(next) = (try n.peers[i].wire.next(now / 1000)) else { return n.spoil(i, now) }
+        let .Some(heard) = next else { return }
+        match heard {
+            .Greeting(start) => {
+                for g in n.greetings { if g.0 == start { return n.spoil(i, now) } }
+                if n.greetings.len() < 4096 { n.greetings.push((start, now)) }
+            }
+            .Ready => n.opened_link(i, now)
+            .Caller(key, blocks) => {
+                let .Some(hash) = n.introduced(key, blocks, now) else { return n.spoil(i, now) }
+                n.peers[i].hash = .Some(hash)
+                n.opened_link(i, now)
+            }
+            .Frame(d) => { if !n.on_frame(i, d, now)? { return n.drop_peer(i, now) } }
+        }
+    }
+}
+
+/// Кто позвонил: визитка в блоках подписана, и ключ из неё — тот самый, которым звонят.
+fn Node.introduced(mut n: Node, key: [u8; 32], blocks: [u8], now: u64) -> Option<[u8; 32]> {
+    let .Ok(list) = (try parse_blocks(blocks)) else { return .None }
+    if list.is_empty() || list[0].kind != BLOCK_ROUTER_INFO || list[0].to - list[0].from < 2 { return .None }
+    let raw = blocks[list[0].from + 1..list[0].to]
+    let .Ok(info) = (try parse_router_info(raw)) else { return .None }
+    if info.signature != Signature.Valid || info.hash == n.us || (property(info.options, "netId") ?? "2") != "${n.cfg.net_id}" { return .None }
+    let ours = false
+    for a in info.addresses {
+        if !a.transport.starts_with("NTCP2") { continue }
+        let s = i2p_base64_decode(property(a.options, "s") ?? "")
+        if s.len() == 32 && bytes_32(s, 0) == key { ours = true }
+    }
+    if !ours { return .None }
+    // Роутер без адреса в NetDB не попадёт, но поговорить с ним можно.
+    n.netdb.add(raw, now)
+    .Some(info.hash)
+}
+
+fn Node.opened_link(mut n: Node, i: u64, now: u64) {
+    n.peers[i].open = true
+    n.peers[i].used_ms = now
+    let waiting = n.peers[i].waiting.clone()
+    n.peers[i].waiting = []
+    for b in waiting { let _: Option<()> = try n.peers[i].wire.send(b) }
+    let .Some(hash) = n.peers[i].hash else { return }
+    n.netdb.praise(hash)
+}
+
+/// Кадр с блоками. `false` — собеседник попрощался или несёт бессмыслицу.
+fn Node.on_frame(mut n: Node, i: u64, d: [u8], now: u64) -> bool
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    let .Ok(list) = (try parse_blocks(d)) else { return false }
+    let .Some(from) = n.peers[i].hash else { return false }
+    for b in list {
+        if b.kind == BLOCK_BYE { return false }
+        if b.kind == BLOCK_ROUTER_INFO && b.to > b.from + 1 {
+            let raw = d[b.from + 1..b.to]
+            // Чужие визитки, которых не просили, не берём: иначе NetDB заполнил бы любой сосед.
+            if (try parse_router_info(raw)) is .Ok(info) && info.hash == from { n.netdb.add(raw, now) }
+        }
+        if b.kind != BLOCK_I2NP || b.to - b.from < 9 { continue }
+        if std.bytes.load_u32_be(d, b.from + 5).to_u64() + 60 < now / 1000 { continue }
+        let kind = d[b.from]
+        if kind == TUNNEL_DATA || kind == TUNNEL_GATEWAY || kind == SHORT_TUNNEL_BUILD { n.peers[i].used_ms = now }
+        n.handle(kind, std.bytes.load_u32_be(d, b.from + 1), d[b.from + 9..b.to], from, now)?
+    }
+    true
+}
+
+/// Рукопожатие испорчено: чужому не отвечаем ничего, со своим расстаёмся.
+fn Node.spoil(mut n: Node, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    if n.peers[i].hash is .Some(_) { return n.drop_peer(i, now) }
+    n.peers[i].dead = true
+    n.peers[i].wire.inbox.clear()
+    n.peers[i].wire.outbox.clear()
+    n.peers[i].sent = 0
+}
+
+/// Закрывает соединение и убирает его из списка. На место `i` встаёт последнее.
+fn Node.drop_peer(mut n: Node, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let _: Option<()> = try std.sys.Poll.deregister(mut n.poll, n.peers[i].fd)
+    close_raw(n.peers[i].fd)
+    let hash = n.peers[i].hash
+    let open = n.peers[i].open
+    let _: Option<Peer> = try n.peers.swap_remove(i)
+    let .Some(name) = hash else { return }
+    // Не дозвонились — сосед пропал. Оборвался разговор — позвоним ещё раз, если сосед нам нужен.
+    if !open { n.neighbour_lost(name, now) } else if n.is_neighbour(name) { n.redial.push(name) }
+}
+
+/// Отправляет накопленное. Вызывается раз за круг, поэтому мелкие кадры уходят вместе.
+fn Node.flush_peers(mut n: Node, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.os.Errno } {
+    let redial = move n.redial
+    n.redial = []
+    for hash in redial { if !n.is_linked(hash) { n.connect_to(hash, now)? } }
+    let i: u64 = 0
+    while i < n.peers.len() {
+        if n.peers[i].connecting || n.peers[i].dead || (n.peers[i].wire.outbox.is_empty() && !n.peers[i].blocked) {
+            i += 1
+            continue
+        }
+        let alive = true
+        while n.peers[i].sent < n.peers[i].wire.outbox.len() {
+            match write_raw(n.peers[i].fd, n.peers[i].wire.outbox, n.peers[i].sent) {
+                .Some(0) => break
+                .Some(k) => n.peers[i].sent += k
+                .None => {
+                    alive = false
+                    break
+                }
+            }
+        }
+        if !alive {
+            n.drop_peer(i, now)
+            continue
+        }
+        let sent = n.peers[i].sent
+        n.peers[i].wire.outbox.consume(sent)
+        n.peers[i].sent = 0
+        let blocked = !n.peers[i].wire.outbox.is_empty()
+        if blocked != n.peers[i].blocked {
+            n.peers[i].blocked = blocked
+            let interest = if blocked { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+            let _: Option<()> = try std.sys.Poll.modify(mut n.poll, n.peers[i].fd, std.sys.Token { raw: n.peers[i].id }, interest)
+        }
+        i += 1
+    }
+}
+
+fn Node.tick_peers(mut n: Node, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let i: u64 = 0
+    while i < n.peers.len() {
+        let late = !n.peers[i].open && now > n.peers[i].born_ms + HANDSHAKE_MS
+        let idle = n.peers[i].open && now > n.peers[i].used_ms + IDLE_LINK_MS
+        if late || idle { n.drop_peer(i, now) } else { i += 1 }
+    }
+}

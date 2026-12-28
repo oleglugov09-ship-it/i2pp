@@ -150,11 +150,59 @@ fn lookup(path: str, key: [u8; 32]) -> u8
 
 fn count_fits(n: u64) -> bool { n >= 1 && n <= MAX_HOPS }
 
+/// Настройки ноды из аргументов. Всё, кроме адреса в сети, только на 127.0.0.0/8: наружу нода пока не ходит.
+fn node_config(args: [str]) -> Option<Config> {
+    let c = Config { dir: "", host: "127.0.0.1", port: 0, net_id: 99, hops: 2, tunnels: 3, proxy: .None, serve: .None, transit: 200, rate: 1024 * 1024 }
+    if args.len % 2 != 0 { return .None }
+    for i in 0..args.len / 2 {
+        let value = args[2 * i + 1]
+        let number: Option<u64> = try value.parse_u64()
+        let local: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse(value)
+        let here = value.starts_with("127.") && local is .Some(_)
+        match args[2 * i] {
+            "--dir" => c.dir = value.clone()
+            "--listen" => {
+                let .Some(at) = local else { return .None }
+                if !here { return .None }
+                c.host = value.split(":")[0].clone()
+                c.port = at.port()
+            }
+            "--proxy" => {
+                if !here { return .None }
+                c.proxy = local
+            }
+            "--serve" => {
+                if !here { return .None }
+                c.serve = local
+            }
+            "--net" => {
+                // Два — номер настоящей сети: туда учебной ноде рано.
+                let .Some(k) = number else { return .None }
+                if k < 3 || k > 255 { return .None }
+                c.net_id = k.to_u8()
+            }
+            "--hops" => {
+                let .Some(k) = number else { return .None }
+                if !count_fits(k) { return .None }
+                c.hops = k
+            }
+            "--transit" => {
+                let .Some(k) = number else { return .None }
+                if k > 10_000 { return .None }
+                c.transit = k
+            }
+            _ => return .None
+        }
+    }
+    if c.dir.is_empty() || c.port == 0 { .None } else { .Some(c) }
+}
+
 /// `Tunnel` хранит место первого файла среди аргументов, `Circle` — его и место разделителя.
 @derive(Copy)
-priv enum Command { Inspect, Connect, Tunnel(u64), Circle(u64, u64), Lookup([u8; 32]), Search([u8; 32]) }
+priv enum Command { Node, Inspect, Connect, Tunnel(u64), Circle(u64, u64), Lookup([u8; 32]), Search([u8; 32]) }
 
 fn parse_command(args: [str]) -> Option<Command> {
+    if args.len > 1 && args[0] == "node" && node_config(args[1..args.len]) is .Some(_) { return .Some(.Node) }
     if args.len == 2 && args[0] == "inspect" { return .Some(.Inspect) }
     if args.len == 2 && args[0] == "connect" { return .Some(.Connect) }
     if args.len >= 2 && (args[0] == "tunnel" || args[0] == "circle") {
@@ -182,11 +230,17 @@ pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
         let .Some(command) = parse_command(args) else {
-            std.sys.Stdio.eprintln("Использование:\n  i2pp inspect ФАЙЛ\n  i2pp connect ФАЙЛ\n  i2pp lookup ФАЙЛ ХЕШ\n  i2pp search ФАЙЛ ХЕШ\n  i2pp tunnel [-m ТЕКСТ] ФАЙЛ...\n  i2pp circle [-m ТЕКСТ] ФАЙЛ... -- ФАЙЛ...")
+            std.sys.Stdio.eprintln("Использование:\n  i2pp inspect ФАЙЛ\n  i2pp connect ФАЙЛ\n  i2pp lookup ФАЙЛ ХЕШ\n  i2pp search ФАЙЛ ХЕШ\n  i2pp tunnel [-m ТЕКСТ] ФАЙЛ...\n  i2pp circle [-m ТЕКСТ] ФАЙЛ... -- ФАЙЛ...\n  i2pp node --dir ПАПКА --listen 127.0.0.1:ПОРТ [--proxy 127.0.0.1:ПОРТ] [--serve 127.0.0.1:ПОРТ]\n            [--net НОМЕР] [--hops УЗЛОВ] [--transit ТУННЕЛЕЙ]")
             return 2
+        }
+        if args[0] == "node" && node_config(args[1..args.len()]) is .Some(c) {
+            let failed: Option<()> = try run_node(c)
+            std.sys.Stdio.eprintln(if failed is .Some(_) { "Нода остановлена" } else { "Нода остановилась: папка, адрес или очередь событий недоступны" })
+            return 1
         }
         try {
             match command {
+                .Node => 1
                 .Inspect => inspect(args[1])?
                 .Connect => connect(args[1])?
                 .Tunnel(first) => tunnel(args[first..args.len()], if first == 3 { args[2] } else { "" })?

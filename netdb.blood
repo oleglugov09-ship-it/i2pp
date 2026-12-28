@@ -1,0 +1,169 @@
+/// NetDB: визитки роутеров, которые мы знаем, в памяти и на диске, и кому из них можно верить.
+namespace i2pp
+
+/// Известный роутер, к которому можно подключиться.
+pub struct Known {
+    pub raw: std.bytes.Bytes
+    pub hop: Hop
+    pub published_ms: u64
+    pub floodfill: bool
+    /// Неудачи подряд: чем их больше, тем реже зовём.
+    failures: u64
+    /// До этого времени не зовём совсем.
+    avoid_ms: u64
+    saved: bool
+}
+
+pub struct NetDb { list: Vec<Known>, dir: str, net_id: u8 }
+
+/// Больше не храним: первыми уходят самые старые.
+priv const MAX_ROUTERS: u64 = 2000
+/// Визитка старше уже ничего не говорит о роутере.
+priv const MAX_AGE_MS: u64 = 24 * 3_600_000
+priv const MAX_RAW: u64 = 16_384
+priv const AVOID_MS: u64 = 20_000
+priv const MAX_FAILURES: u64 = 15
+
+/// Читает NetDB с диска. Файлы называются так же, как у i2pd, поэтому первые визитки можно просто скопировать.
+pub fn NetDb.load(dir: str, net_id: u8, now_ms: u64) -> NetDb needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let db = NetDb { list: [], dir: dir.clone(), net_id }
+    for e in std.sys.Fs.list(dir)? {
+        if !e.name.starts_with("routerInfo-") || !e.name.ends_with(".dat") { continue }
+        let path = "$dir/${e.name}"
+        // Испорченный файл не повод не запускаться.
+        let good = false
+        if (try std.sys.Fs.read(path)) is .Ok(raw) && db.add(raw, now_ms) is .Some(hash) && db.find(hash) is .Some(i) {
+            db.list[i].saved = true
+            good = true
+        }
+        if !good { let _: Option<()> = try std.sys.Fs.remove(path) }
+    }
+    db
+}
+
+fn NetDb.find(db: NetDb, hash: [u8; 32]) -> Option<u64> {
+    for i in 0..db.list.len() { if db.list[i].hop.hash == hash { return .Some(i) } }
+    .None
+}
+
+fn NetDb.file(db: NetDb, hash: [u8; 32]) -> str { "${db.dir}/routerInfo-${i2p_base64(hash)}.dat" }
+
+/// Записывает новые визитки. Не вышло — попробуем в следующий раз.
+pub fn NetDb.save(mut db: NetDb) needs { std.sys.Fs } {
+    for i in 0..db.list.len() {
+        if db.list[i].saved { continue }
+        let done: Option<()> = try std.sys.Fs.write_atomic(db.file(db.list[i].hop.hash), db.list[i].raw)
+        db.list[i].saved = done is .Some(_)
+    }
+}
+
+pub fn NetDb.count(db: NetDb) -> u64 { db.list.len() }
+pub fn NetDb.has(db: NetDb, hash: [u8; 32]) -> bool { db.find(hash) is .Some(_) }
+
+/// Добавляет визитку, если она подписана, из нашей сети, новее известной и к роутеру можно подключиться.
+pub fn NetDb.add(mut db: NetDb, raw: [u8], now_ms: u64) -> Option<[u8; 32]> {
+    if raw.len > MAX_RAW { return .None }
+    let .Ok(info) = (try parse_router_info(raw)) else { return .None }
+    if info.signature != Signature.Valid || (try ntcp2_peer(info)) is .Err(_) { return .None }
+    if (property(info.options, "netId") ?? "2") != "${db.net_id}" { return .None }
+    if info.published_ms > now_ms + 120_000 || info.published_ms + MAX_AGE_MS < now_ms { return .None }
+    let .Some(key) = info.encryption_key else { return .None }
+    let k = Known {
+        raw: std.bytes.Bytes.new(), hop: Hop { hash: info.hash, key }, published_ms: info.published_ms,
+        floodfill: (property(info.options, "caps") ?? "").contains("f"), failures: 0, avoid_ms: 0, saved: false,
+    }
+    k.raw.push_bytes(raw)
+    if db.find(info.hash) is .Some(i) {
+        if db.list[i].published_ms < info.published_ms {
+            k.failures = db.list[i].failures
+            k.avoid_ms = db.list[i].avoid_ms
+            db.list[i] = move k
+        }
+        return .Some(info.hash)
+    }
+    if db.list.len() >= MAX_ROUTERS {
+        let oldest: u64 = 0
+        for i in 1..db.list.len() { if db.list[i].published_ms < db.list[oldest].published_ms { oldest = i } }
+        let _: Option<Known> = try db.list.remove(oldest)
+    }
+    db.list.push(move k)
+    .Some(info.hash)
+}
+
+/// Забывает давно не обновлявшиеся визитки, в том числе на диске.
+pub fn NetDb.tick(mut db: NetDb, now_ms: u64) needs { std.sys.Fs } {
+    for i in 0..db.list.len() {
+        if db.list[i].published_ms + MAX_AGE_MS < now_ms { let _: Option<()> = try std.sys.Fs.remove(db.file(db.list[i].hop.hash)) }
+    }
+    db.list.retain(|k| k.published_ms + MAX_AGE_MS >= now_ms)
+}
+
+/// Роутер не отвечает на соединение: некоторое время не зовём его никуда.
+pub fn NetDb.blame(mut db: NetDb, hash: [u8; 32], now_ms: u64) {
+    let .Some(i) = db.find(hash) else { return }
+    db.list[i].failures = std.num.min(db.list[i].failures + 1, MAX_FAILURES)
+    db.list[i].avoid_ms = now_ms + AVOID_MS * db.list[i].failures
+}
+
+/// Туннель через роутер не вышел, но виноват, может быть, и не он.
+pub fn NetDb.doubt(mut db: NetDb, hash: [u8; 32]) {
+    if db.find(hash) is .Some(i) { db.list[i].failures = std.num.min(db.list[i].failures + 1, MAX_FAILURES) }
+}
+
+pub fn NetDb.praise(mut db: NetDb, hash: [u8; 32]) {
+    let .Some(i) = db.find(hash) else { return }
+    db.list[i].failures = 0
+    db.list[i].avoid_ms = 0
+}
+
+pub fn NetDb.is_avoided(db: NetDb, hash: [u8; 32], now_ms: u64) -> bool { db.find(hash) is .Some(i) && now_ms < db.list[i].avoid_ms }
+
+/// Случайные роутеры для туннеля, все разные. `.None` — столько не нашлось: строить короче, чем просили, нельзя.
+pub fn NetDb.pick(db: NetDb, count: u64, random: [u8], now_ms: u64) -> Option<Vec<Hop>> requires random.len >= 256 {
+    let list: Vec<Hop> = []
+    if db.list.is_empty() { return .None }
+    for i in 0..random.len / 8 {
+        if list.len() == count { break }
+        let r = std.bytes.load_u64_le(random, i * 8)
+        let n = (r & 0xffff_ffff) % db.list.len()
+        let failures = db.list[n].failures
+        if now_ms < db.list[n].avoid_ms || (failures > 0 && (r >> 32) % (failures + 1) != 0) { continue }
+        let hop = db.list[n].hop
+        let twice = false
+        for h in list { if h.hash == hop.hash { twice = true } }
+        if !twice { list.push(hop) }
+    }
+    if list.len() == count { .Some(list) } else { .None }
+}
+
+/// Ближайший к `key` floodfill не из списка `tried`: он и должен знать запись с таким хешем.
+pub fn NetDb.closest(db: NetDb, key: [u8; 32], tried: [[u8; 32]], now_ms: u64) -> Option<Hop> {
+    let place = routing_key(key, now_ms)
+    let best: Option<Hop> = .None
+    for k in db.list {
+        if !k.floodfill || now_ms < k.avoid_ms || is_among(tried, k.hop.hash) { continue }
+        if best is .Some(b) && !is_closer(routing_key(k.hop.hash, now_ms), routing_key(b.hash, now_ms), place) { continue }
+        best = .Some(k.hop)
+    }
+    best
+}
+
+fn is_among(list: [[u8; 32]], hash: [u8; 32]) -> bool {
+    for h in list { if h == hash { return true } }
+    false
+}
+
+/// Визитки, которые пора обновить: самая старая из тех, что старше `age_ms`.
+pub fn NetDb.stale(db: NetDb, age_ms: u64, now_ms: u64) -> Option<[u8; 32]> {
+    let oldest: Option<(u64, [u8; 32])> = .None
+    for k in db.list {
+        if k.published_ms + age_ms > now_ms || now_ms < k.avoid_ms { continue }
+        if oldest is .Some((t, _)) && t <= k.published_ms { continue }
+        oldest = .Some((k.published_ms, k.hop.hash))
+    }
+    match oldest {
+        .Some((_, hash)) => .Some(hash)
+        .None => .None
+    }
+}

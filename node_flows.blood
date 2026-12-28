@@ -1,0 +1,371 @@
+/// Получатель ноды: его LeaseSet, потоки и местные программы — браузер у прокси и сервер, который мы открываем.
+namespace i2pp
+
+/// Поток I2P вместе с местным соединением TCP.
+struct Flow {
+    id: u64
+    /// Местное соединение; после закрытия поток ещё немного отвечает на повторы.
+    fd: Option<i32>
+    browser: bool
+    connecting: bool
+    inbox: std.bytes.Bytes
+    outbox: std.bytes.Bytes
+    sent: u64
+    /// Местная программа больше ничего не пришлёт.
+    eof: bool
+    /// Что просили у очереди событий: бит 1 — чтение, бит 2 — запись.
+    watched: u8
+    stage: FlowStage
+    site: [u8; 32]
+    port: u16
+    born_ms: u64
+    active_ms: u64
+    /// Меняется при каждом тайм-ауте потока: так пробуем другие туннели.
+    route: u64
+    seen_timeouts: u64
+    stream: Stream
+}
+
+@derive(Copy, Eq)
+enum FlowStage {
+    /// Ждём заголовков от браузера.
+    Head
+    /// Ищем LeaseSet сайта.
+    Search
+    Talk
+    /// Осталось отдать местной программе `outbox` и закрыться.
+    Farewell
+}
+
+@derive(Copy)
+struct Publishing { token: u32, tried: u64, until_ms: u64 }
+
+priv const MAX_FLOWS: u64 = 256
+/// Столько потоков может открыть нам один собеседник.
+priv const MAX_FROM_ONE: u64 = 64
+priv const MAX_LEASE_SETS: u64 = 256
+priv const LOCAL_CHUNK: u64 = 65_536
+priv const HEAD_MS: u64 = 30_000
+priv const SEARCH_MS: u64 = 40_000
+priv const FLOW_IDLE_MS: u64 = 5 * 60_000
+/// Собираем перемены во входящих туннелях столько времени.
+priv const SETTLE_MS: u64 = 1500
+priv const PUBLISH_WAIT_MS: u64 = 5000
+priv const RENEW_S: u64 = 90
+
+fn Node.entries_changed(mut n: Node, now: u64) { if n.stale_ms is .None { n.stale_ms = .Some(now) } }
+
+fn Node.lease_index(n: Node, hash: [u8; 32]) -> Option<u64> {
+    for i in 0..n.leases.len() { if n.leases[i].hash == hash { return .Some(i) } }
+    .None
+}
+
+/// DatabaseStore с LeaseSet: из поиска или приложенный собеседником. Подпись говорит за себя, кто принёс — неважно.
+fn Node.lease_found(mut n: Node, body: [u8], now: u64) {
+    if body.len < 37 || body[32] & 0x0f != STORE_LEASE_SET_2 { return }
+    let at: u64 = if std.bytes.load_u32_be(body, 33) != 0 { 37 + 36 } else { 37 }
+    if body.len < at { return }
+    let .Ok(l) = (try parse_lease_set(body[at..body.len], now / 1000)) else { return }
+    if l.hash != bytes_32(body, 0) || l.hash == n.me.hash { return }
+    let hash = l.hash
+    match n.lease_index(hash) {
+        .Some(i) => { if l.published_s >= n.leases[i].published_s { n.leases[i] = l } }
+        .None => {
+            if n.leases.len() >= MAX_LEASE_SETS { let _: Option<LeaseSet> = try n.leases.remove(0) }
+            n.leases.push(l)
+        }
+    }
+    n.wanted.retain(|w| !w.lease || w.key != hash)
+}
+
+fn Node.lease_missing(mut n: Node, hash: [u8; 32]) {
+    for i in 0..n.flows.len() {
+        if n.flows[i].stage == .Search && n.flows[i].site == hash {
+            n.flows[i].refuse(error_page("504 Gateway Timeout", "Сайт не найден: никто не знает его LeaseSet."))
+        }
+    }
+}
+
+fn Flow.refuse(mut f: Flow, page: std.bytes.Bytes) {
+    f.outbox.push_bytes(page)
+    f.stage = .Farewell
+}
+
+/// Шифрует сообщение для `site` и отправляет его в один из туннелей получателя.
+fn Node.mail(mut n: Node, site: [u8; 32], message: Option<Clove>, route: u64, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.os.Errno } {
+    let .Some(l) = n.lease_index(site) else { return n.want(site, true, now) }
+    if n.leases[l].expires_s < now / 1000 + RENEW_S { n.want(site, true, now) }
+    let ways: Vec<Lease> = []
+    for x in n.leases[l].leases { if x.ends_s > now / 1000 { ways.push(x) } }
+    let exits = n.usable(false, now)
+    if ways.is_empty() || exits.is_empty() { return }
+    let sealed: Option<std.bytes.Bytes> = try { .Some(n.garlic.seal(n.leases[l].key, message, now)?) } catch {
+        std.os.Errno { code } => fail std.os.Errno { code }
+        _ => .None
+    }
+    let .Some(body) = sealed else { return }
+    let way = ways[(route / exits.len()) % ways.len()]
+    n.send_out(exits[route % exits.len()], .ToTunnel(way.gateway, way.tunnel), GARLIC, random_id()?, body, now)?
+}
+
+fn Node.tick_destination(mut n: Node, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.os.Errno } {
+    for key in n.garlic.owed() {
+        let site: Option<[u8; 32]> = .None
+        for l in n.leases { if l.key == key { site = .Some(l.hash) } }
+        if site is .Some(hash) { n.mail(hash, .None, n.probe_round, now)? }
+    }
+    let alive_s = now / 1000
+    n.leases.retain(|l| l.expires_s > alive_s)
+    if n.stale_ms is .Some(t) && now >= t + SETTLE_MS {
+        let mine: Vec<Lease> = []
+        for i in n.usable(true, now) { if mine.len() < MAX_LEASES { mine.push(n.live[i].lease()) } }
+        n.stale_ms = .None
+        if !mine.is_empty() {
+            n.garlic.set_lease_set(n.me.lease_set(mine, now / 1000))
+            // Клиенту публиковаться незачем: собеседники получают LeaseSet вместе с первым сообщением.
+            if n.cfg.serve is .Some(_) { n.publishing = .Some(Publishing { token: 0, tried: 0, until_ms: now }) }
+        }
+    }
+    if n.publishing is .Some(p) && now >= p.until_ms { n.publish_lease(p.tried, now)? }
+}
+
+/// Просит floodfill, ближайший к нам из ещё не спрошенных, сохранить наш LeaseSet: через туннель и в конверте.
+fn Node.publish_lease(mut n: Node, tried: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.os.Errno } {
+    let random = std.sys.Random.bytes(48)?
+    let dice = std.bytes.load_u64_le(random, 32) & 0xffff_ffff
+    let token = std.bytes.load_u32_be(random, 40) | 1
+    let exits = n.usable(false, now)
+    let told: Vec<[u8; 32]> = []
+    let to = n.netdb.closest(n.me.hash, told, now)
+    for _ in 0..tried {
+        if to is .Some(h) { told.push(h.hash) }
+        to = n.netdb.closest(n.me.hash, told, now)
+    }
+    let .Some(floodfill) = to else {
+        // Обошли всех: начинаем сначала.
+        n.publishing = .Some(Publishing { token: 0, tried: 0, until_ms: now + PUBLISH_WAIT_MS })
+        return
+    }
+    let back = n.entry(dice, now)
+    if exits.is_empty() || back is .None {
+        n.publishing = .Some(Publishing { token: 0, tried, until_ms: now + 500 })
+        return
+    }
+    n.publishing = .Some(Publishing { token, tried: (tried + 1) % 8, until_ms: now + PUBLISH_WAIT_MS })
+    let .Some(entry) = back else { return }
+    let body = store_lease_set(n.me.hash, n.garlic.lease_set, .Some((token, entry)))
+    let id = random_id()?
+    let .Ok(sealed) = (try seal_for_router(floodfill.key, Clove { kind: DATABASE_STORE, id, body: move body }, random[0..32], now)) else { return }
+    n.send_out(exits[dice % exits.len()], .ToRouter(floodfill.hash), GARLIC, id, sealed, now)?
+}
+
+fn Node.new_flow(mut n: Node, fd: i32, browser: bool, connecting: bool, stage: FlowStage, stream: Stream, now: u64) {
+    let id = n.next_id
+    n.next_id += 1
+    n.flows.push(Flow {
+        id, fd: .Some(fd), browser, connecting, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), sent: 0, eof: false, watched: 0,
+        stage, site: stream.peer, port: stream.port, born_ms: now, active_ms: now, route: id, seen_timeouts: 0, stream: stream.clone(),
+    })
+}
+
+fn Node.accept_browsers(mut n: Node, listener: i32, now: u64) needs { std.sys.Net } {
+    loop {
+        let .Some(fd) = accept_one(listener) else { return }
+        if n.flows.len() >= MAX_FLOWS {
+            close_raw(fd)
+            continue
+        }
+        let nobody: [u8; 32] = [0; 32]
+        n.new_flow(fd, true, false, .Head, Stream.open(0, nobody, nobody, 80), now)
+    }
+}
+
+/// Сообщение Data от владельца ключа `key`.
+fn Node.on_data(mut n: Node, key: [u8; 32], body: [u8], now: u64) needs { std.sys.Net, std.sys.Random } fails { std.os.Errno } {
+    let .Ok(.Some(data)) = (try open_stream_data(body)) else { return }
+    let (port, d) = move data
+    let .Ok(p) = (try parse_packet(d)) else { return }
+    for i in 0..n.flows.len() {
+        if n.flows[i].stage != .Talk && n.flows[i].stage != .Farewell { continue }
+        if n.flows[i].stream.peer_key != key { continue }
+        let known = if p.send_id != 0 { n.flows[i].stream.our_id == p.send_id } else { n.flows[i].stream.their_id == p.receive_id }
+        if !known { continue }
+        n.flows[i].active_ms = now
+        let _: Option<()> = try n.flows[i].stream.receive(p, d, now)
+        return
+    }
+    let .Some(server) = n.cfg.serve else { return }
+    if p.flags & FLAG_SYN == 0 || n.flows.len() >= MAX_FLOWS { return }
+    let .Ok(.Some(stream)) = (try Stream.accept(p, d, random_id()? | 1, n.me.hash, key, port)) else { return }
+    // Подпись доказывает имя, а LeaseSet связывает имя с ключом сеанса: иначе чужое приветствие мог бы переслать кто угодно.
+    let .Some(l) = n.lease_index(stream.peer) else { return }
+    if n.leases[l].key != key { return }
+    let same: u64 = 0
+    for f in n.flows { if f.site == stream.peer { same += 1 } }
+    if same >= MAX_FROM_ONE { return }
+    let started: Option<(i32, bool)> = match (try std.sys.Net.connect_start(server)) {
+        .Ok(.Connected { fd }) => .Some((std.os.into_raw(move fd), false))
+        .Ok(.InProgress { fd }) => .Some((std.os.into_raw(move fd), true))
+        .Err(_) => .None
+    }
+    let .Some((fd, connecting)) = started else { return }
+    n.new_flow(fd, false, connecting, .Talk, stream, now)
+    let last = n.flows.len() - 1
+    let _: Option<()> = try n.flows[last].stream.receive(p, d, now)
+}
+
+fn Node.on_local(mut n: Node, i: u64, e: std.sys.PollEvent, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(fd) = n.flows[i].fd else { return }
+    if n.flows[i].connecting {
+        if !finish_connect(fd) { return n.hang_up(i) }
+        n.flows[i].connecting = false
+        return
+    }
+    if (e.readable || e.hangup || e.error) && !n.flows[i].eof && n.flows[i].inbox.len() < LOCAL_CHUNK {
+        match read_raw(fd, mut n.flows[i].inbox, LOCAL_CHUNK) {
+            .Some(k) => if k > 0 { n.flows[i].active_ms = now }
+            // Браузер мог закрыть только свою половину; если он ушёл совсем, это покажет запись.
+            .None => n.flows[i].eof = true
+        }
+    }
+}
+
+/// Закрывает местное соединение; поток собеседнику обрывает, если тот ещё не попрощался.
+fn Node.hang_up(mut n: Node, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(fd) = n.flows[i].fd else { return }
+    if n.flows[i].watched != 0 { let _: Option<()> = try std.sys.Poll.deregister(mut n.poll, fd) }
+    close_raw(fd)
+    n.flows[i].fd = .None
+    n.flows[i].watched = 0
+}
+
+fn Node.watch(mut n: Node, i: u64, want: u8) needs { std.sys.Poll } {
+    let .Some(fd) = n.flows[i].fd else { return }
+    let had = n.flows[i].watched
+    if had == want { return }
+    let token = std.sys.Token { raw: n.flows[i].id }
+    let interest = if want == 3 { std.sys.Interest.of(.Readable).with(.Writable) } else if want == 2 { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    let done: Option<()> = if want == 0 { try std.sys.Poll.deregister(mut n.poll, fd) }
+    else if had == 0 { try std.sys.Poll.register(mut n.poll, fd, token, interest) }
+    else { try std.sys.Poll.modify(mut n.poll, fd, token, interest) }
+    if done is .Some(_) { n.flows[i].watched = want }
+}
+
+/// Двигает все потоки: из сокетов в сеть и обратно.
+fn Node.pump_flows(mut n: Node, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.os.Errno } {
+    let i: u64 = 0
+    while i < n.flows.len() {
+        if n.pump(i, now)? { i += 1 } else {
+            n.hang_up(i)
+            let _: Option<Flow> = try n.flows.remove(i)
+        }
+    }
+}
+
+/// `false` — поток закончен.
+fn Node.pump(mut n: Node, i: u64, now: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.os.Errno } {
+    match n.flows[i].stage {
+        .Head => {
+            if n.flows[i].eof || now > n.flows[i].born_ms + HEAD_MS { return false }
+            n.read_head(i, now)
+        }
+        .Search => {
+            let site = n.flows[i].site
+            if n.lease_index(site) is .Some(l) {
+                let s = Stream.open(random_id()? | 1, site, n.leases[l].key, n.flows[i].port)
+                n.flows[i].stream = s
+                n.flows[i].stage = .Talk
+            } else if now > n.flows[i].born_ms + SEARCH_MS { n.lease_missing(site) }
+        }
+        _ => ()
+    }
+    if n.flows[i].stage == .Talk {
+        let k = std.num.min(n.flows[i].inbox.len(), n.flows[i].stream.room())
+        if k > 0 {
+            n.flows[i].stream.write(n.flows[i].inbox.view_range(0, k))
+            n.flows[i].inbox.consume(k)
+        }
+        // Сервер закрыл соединение — ответ закончен. Браузер так не прощаются: он ещё ждёт ответа.
+        if n.flows[i].eof && !n.flows[i].browser && n.flows[i].inbox.is_empty() { n.flows[i].stream.finish() }
+        let ready = n.flows[i].stream.ready.len()
+        if ready > 0 && n.flows[i].outbox.len() < LOCAL_CHUNK {
+            let k = std.num.min(ready, LOCAL_CHUNK)
+            if n.flows[i].fd is .Some(_) { n.flows[i].outbox.push_bytes(n.flows[i].stream.ready.view_range(0, k)) }
+            n.flows[i].stream.took(k)
+        }
+    }
+    if n.flows[i].fd is .Some(fd) && !n.flows[i].connecting {
+        while n.flows[i].sent < n.flows[i].outbox.len() {
+            match write_raw(fd, n.flows[i].outbox, n.flows[i].sent) {
+                .Some(0) => break
+                .Some(k) => n.flows[i].sent += k
+                .None => {
+                    // Местная программа ушла, не дождавшись конца.
+                    let last = n.flows[i].stream.abort(n.me)
+                    if last is .Some(p) { n.mail_packet(i, p, now)? }
+                    return false
+                }
+            }
+        }
+        let sent = n.flows[i].sent
+        n.flows[i].outbox.consume(sent)
+        n.flows[i].sent = 0
+    }
+    let drained = n.flows[i].outbox.is_empty()
+    if n.flows[i].stage == .Farewell { if drained { return false } } else if n.flows[i].stage == .Talk {
+        for p in n.flows[i].stream.poll(n.me, now) { n.mail_packet(i, p, now)? }
+        let timeouts = n.flows[i].stream.timeouts
+        if timeouts > n.flows[i].seen_timeouts { n.flows[i].route += 1 }
+        n.flows[i].seen_timeouts = timeouts
+        let done = n.flows[i].stream.remote_closed || n.flows[i].stream.ended is .Some(_)
+        if done && drained && n.flows[i].stream.ready.is_empty() { n.hang_up(i) }
+        if n.flows[i].fd is .None {
+            if !done { n.flows[i].stream.finish() }
+            if n.flows[i].stream.ended is .Some(_) { return false }
+        }
+        if n.flows[i].stream.ended is .Some(why) && why != .Closed && n.flows[i].browser && n.flows[i].stream.their_id == 0 && drained {
+            n.flows[i].refuse(error_page("504 Gateway Timeout", "Сайт не отвечает."))
+        }
+    }
+    if now > n.flows[i].active_ms + FLOW_IDLE_MS { return false }
+    let read: u8 = if !n.flows[i].eof && n.flows[i].inbox.len() < LOCAL_CHUNK && n.flows[i].stage != .Farewell { 1 } else { 0 }
+    let write: u8 = if n.flows[i].connecting || !n.flows[i].outbox.is_empty() { 2 } else { 0 }
+    n.watch(i, if n.flows[i].connecting { 2 } else { read | write })
+    true
+}
+
+fn Node.mail_packet(mut n: Node, i: u64, packet: std.bytes.Bytes, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.os.Errno } {
+    let body = stream_data(packet, if n.flows[i].browser { n.flows[i].port } else { 0 })
+    let site = n.flows[i].stream.peer
+    let route = n.flows[i].route
+    let message = Clove { kind: I2NP_DATA, id: random_id()?, body: move body }
+    n.mail(site, .Some(message), route, now)?
+}
+
+/// Заголовки запроса пришли целиком — узнаём, к какому сайту.
+fn Node.read_head(mut n: Node, i: u64, now: u64) {
+    let whole = n.flows[i].inbox.len()
+    let end = match head_end(n.flows[i].inbox) {
+        .Some(e) => e
+        .None => {
+            if whole > MAX_HEAD { n.flows[i].refuse(BadRequest.TooLong.page()) }
+            return
+        }
+    }
+    match (try read_request(n.flows[i].inbox.view_range(0, end))) {
+        .Err(why) => n.flows[i].refuse(why.page())
+        .Ok(r) => {
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(r.head)
+            rest.push_bytes(n.flows[i].inbox.view_range(end, whole))
+            n.flows[i].inbox = rest
+            n.flows[i].site = r.site
+            n.flows[i].port = r.port
+            n.flows[i].stage = .Search
+            if n.lease_index(r.site) is .None { n.want(r.site, true, now) }
+        }
+    }
+}

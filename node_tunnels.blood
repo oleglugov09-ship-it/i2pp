@@ -1,0 +1,404 @@
+/// Свои туннели ноды: строит заранее, проверяет, заменяет сломанные. Здесь же поиск визиток и LeaseSet.
+namespace i2pp
+
+struct Building { request: BuildRequest, inward: bool, hops: Vec<Hop>, until_ms: u64, via: Option<u32> }
+
+struct Live {
+    tunnel: Tunnel
+    inward: bool
+    hops: Vec<Hop>
+    born_ms: u64
+    assembler: Assembler
+    /// Проверок подряд без ответа.
+    missed: u64
+}
+
+/// Проверка: сообщение себе через пару туннелей.
+@derive(Copy)
+struct Probe { id: u32, out: u32, entry: u32, until_ms: u64 }
+
+/// Чего ищем в NetDB: визитку роутера или LeaseSet.
+struct Wanted { key: [u8; 32], lease: bool, tried: Vec<[u8; 32]>, until_ms: u64 }
+
+priv const TUNNEL_LIFE_MS: u64 = 600_000
+/// За столько до конца строим замену.
+priv const REPLACE_MS: u64 = 150_000
+/// Последние секунды туннелем не пользуемся: часы у всех разные.
+priv const LAST_MS: u64 = 20_000
+priv const BUILD_WAIT_MS: u64 = 6000
+/// i2pd молча выбрасывает просьбы, которые идут чаще.
+priv const BUILD_PAUSE_MS: u64 = 700
+priv const PROBE_EVERY_MS: u64 = 3000
+priv const PROBE_WAIT_MS: u64 = 3000
+priv const MAX_MISSED: u64 = 3
+priv const LOOKUP_WAIT_MS: u64 = 3000
+priv const MAX_TRIED: u64 = 6
+priv const MAX_WANTED: u64 = 64
+priv const FEW_ROUTERS: u64 = 50
+priv const DELIVERY_STATUS: u8 = 10
+
+fn Node.count_live(n: Node, inward: bool) -> u64 {
+    let count: u64 = 0
+    for l in n.live { if l.inward == inward { count += 1 } }
+    count
+}
+
+/// Номера в списке `live` тех туннелей, которыми ещё можно пользоваться.
+fn Node.usable(n: Node, inward: bool, now: u64) -> Vec<u64> {
+    let list: Vec<u64> = []
+    for i in 0..n.live.len() {
+        if n.live[i].inward == inward && now + LAST_MS < n.live[i].born_ms + TUNNEL_LIFE_MS { list.push(i) }
+    }
+    list
+}
+
+/// Вход, на который можно просить прислать ответ.
+fn Node.entry(n: Node, pick: u64, now: u64) -> Option<Lease> {
+    let list = n.usable(true, now)
+    if list.is_empty() { return .None }
+    .Some(n.live[list[pick % list.len()]].lease())
+}
+
+fn Live.lease(l: Live) -> Lease requires l.hops.len() > 0 {
+    Lease { gateway: l.hops[0].hash, tunnel: l.tunnel.first_id, ends_s: (l.born_ms + TUNNEL_LIFE_MS - LAST_MS) / 1000 }
+}
+
+/// Сосед в туннеле: первый узел исходящего или последний входящего.
+fn neighbour(hops: [Hop], inward: bool) -> [u8; 32] requires hops.len > 0 { if inward { hops[hops.len - 1].hash } else { hops[0].hash } }
+
+fn Node.is_neighbour(n: Node, hash: [u8; 32]) -> bool {
+    for l in n.live { if neighbour(l.hops, l.inward) == hash { return true } }
+    for b in n.building { if neighbour(b.hops, b.inward) == hash { return true } }
+    false
+}
+
+/// До соседа не дозвониться: все туннели через него мертвы.
+fn Node.neighbour_lost(mut n: Node, hash: [u8; 32], now: u64) {
+    n.netdb.blame(hash, now)
+    let before = n.live.len()
+    n.live.retain(|l| neighbour(l.hops, l.inward) != hash)
+    n.building.retain(|b| neighbour(b.hops, b.inward) != hash)
+    if n.live.len() != before { n.entries_changed(now) }
+}
+
+/// Отправляет сообщение через исходящий туннель `i`.
+fn Node.send_out(mut n: Node, i: u64, to: Delivery, kind: u8, id: u32, body: [u8], now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.os.Errno } {
+    if i >= n.live.len() || body.len > 60_000 { return }
+    let first = n.live[i].hops[0].hash
+    for payload in fragments(to, id, full_message(kind, id, now, body)) {
+        let data = n.live[i].tunnel.seal(payload, std.sys.Random.bytes(SEAL_RANDOM)?)
+        n.send_to(first, TUNNEL_DATA, random_id()?, data, now)?
+    }
+}
+
+/// Данные одного из наших входящих туннелей. `false` — туннель не наш.
+fn Node.from_tunnel(mut n: Node, body: [u8], now: u64) -> bool
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    if body.len != TUNNEL_DATA_LEN { return false }
+    let id = std.bytes.load_u32_be(body, 0)
+    let mine: Option<u64> = .None
+    for i in 0..n.live.len() { if n.live[i].inward && n.live[i].tunnel.our_id == id { mine = .Some(i) } }
+    let .Some(i) = mine else { return false }
+    let .Ok(l) = (try n.live.swap_remove(i)) else { return false }
+    let Live { tunnel, inward, hops, born_ms, assembler, missed } = move l
+    let got: Option<Vec<TunnelMessage>> = try tunnel.receive_body(mut assembler, body)
+    n.live.push(Live { tunnel, inward, hops, born_ms, assembler, missed })
+    let .Some(list) = got else { return true }
+    for m in list { n.arrived(m.kind, m.id, m.body, now)? }
+    true
+}
+
+/// Сообщение, пришедшее по туннелю. Кто его послал, неизвестно: верим только подписям, меткам и номерам, которые ждём.
+fn Node.arrived(mut n: Node, kind: u8, id: u32, body: [u8], now: u64)
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    if kind != GARLIC { return n.on_clove(kind, id, body, .None, now)? }
+    let .Some(opened) = n.garlic.open(body, now)? else { return }
+    for c in opened.cloves { n.on_clove(c.kind, c.id, c.body, opened.from, now)? }
+}
+
+fn Node.on_clove(mut n: Node, kind: u8, id: u32, body: [u8], from: Option<[u8; 32]>, now: u64)
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    if kind == I2NP_DATA {
+        if from is .Some(key) { n.on_data(key, body, now)? }
+    } else if kind == DATABASE_STORE { n.lease_found(body, now) }
+    else if kind == DATABASE_SEARCH_REPLY { n.advised(body, .None, now) }
+    else if kind == OUTBOUND_BUILD_REPLY { let _ = n.finish_build(id, body, now) }
+    else if kind == DELIVERY_STATUS && body.len >= 4 { n.confirmed(std.bytes.load_u32_be(body, 0)) }
+}
+
+/// Пришло подтверждение: проверки туннелей или публикации LeaseSet.
+fn Node.confirmed(mut n: Node, id: u32) needs { std.sys.Stdio } {
+    if n.publishing is .Some(p) && p.token == id {
+        n.publishing = .None
+        if !n.published { say("LeaseSet опубликован") }
+        n.published = true
+        return
+    }
+    let found: Option<Probe> = .None
+    for p in n.probes { if p.id == id { found = .Some(p) } }
+    let .Some(p) = found else { return }
+    n.probes.retain(|x| x.id != id)
+    for i in 0..n.live.len() { if n.live[i].tunnel.first_id == p.out || n.live[i].tunnel.first_id == p.entry { n.live[i].missed = 0 } }
+}
+
+/// Ответ на просьбу о туннеле. `false` — это не ответ нам.
+fn Node.finish_build(mut n: Node, id: u32, body: [u8], now: u64) -> bool needs { std.sys.Stdio } {
+    let mine: Option<u64> = .None
+    for i in 0..n.building.len() { if n.building[i].request.answer_id() == id { mine = .Some(i) } }
+    let .Some(i) = mine else { return false }
+    let read: Option<Option<BuildAnswer>> = try n.building[i].request.read_records(body)
+    let .Some(.Some(answer)) = read else { return true }
+    let .Ok(b) = (try n.building.remove(i)) else { return true }
+    match answer {
+        .Rejected(k, _) => n.netdb.doubt(b.hops[std.num.min(k, b.hops.len() - 1)].hash)
+        .Accepted => {
+            for h in b.hops { n.netdb.praise(h.hash) }
+            let Building { request, inward, hops, until_ms, via: _ } = move b
+            n.live.push(Live { tunnel: request.into_tunnel(), inward, hops, born_ms: until_ms - BUILD_WAIT_MS, assembler: Assembler { waiting: [] }, missed: 0 })
+            if inward { n.entries_changed(now) }
+            if !n.said_ready && n.count_live(true) > 0 && n.count_live(false) > 0 {
+                n.said_ready = true
+                say("Туннели готовы")
+            }
+        }
+    }
+    true
+}
+
+fn Node.miss(mut n: Node, first_id: u32) {
+    for i in 0..n.live.len() { if n.live[i].tunnel.first_id == first_id { n.live[i].missed += 1 } }
+}
+
+fn Node.tick_tunnels(mut n: Node, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.os.Errno } {
+    // Кто не ответил на просьбу, неизвестно, и туннель, по которому она шла, тоже под подозрением.
+    let late: Vec<(Vec<Hop>, Option<u32>)> = []
+    for b in n.building { if now >= b.until_ms { late.push((b.hops.clone(), b.via)) } }
+    n.building.retain(|b| now < b.until_ms)
+    for (hops, via) in late {
+        for h in hops { n.netdb.doubt(h.hash) }
+        if via is .Some(id) { n.miss(id) }
+    }
+    for p in n.probes.clone() {
+        if now < p.until_ms { continue }
+        n.miss(p.out)
+        n.miss(p.entry)
+    }
+    n.probes.retain(|p| now < p.until_ms)
+    let entries = n.count_live(true)
+    for l in n.live { if l.missed >= MAX_MISSED { for h in l.hops { n.netdb.doubt(h.hash) } } }
+    n.live.retain(|l| l.missed < MAX_MISSED && now < l.born_ms + TUNNEL_LIFE_MS)
+    if n.count_live(true) != entries { n.entries_changed(now) }
+
+    if now >= n.next_probe_ms {
+        n.next_probe_ms = now + PROBE_EVERY_MS
+        n.probe(now)?
+    }
+    if now >= n.next_build_ms && n.building.len() < 2 * n.cfg.tunnels {
+        n.next_build_ms = now + BUILD_PAUSE_MS
+        let entries = n.fresh(true, now)
+        let exits = n.fresh(false, now)
+        // Исходящему нужен входящий, чтобы получить ответ, поэтому при равенстве начинаем с входящего.
+        if entries < n.cfg.tunnels && (entries <= exits || n.usable(true, now).is_empty()) { n.build(true, now)? }
+        else if exits < n.cfg.tunnels && !n.usable(true, now).is_empty() { n.build(false, now)? }
+        else if entries < n.cfg.tunnels { n.build(true, now)? }
+    }
+}
+
+/// Туннели, которым ещё не нужна замена, вместе со строящимися.
+fn Node.fresh(n: Node, inward: bool, now: u64) -> u64 {
+    let count: u64 = 0
+    for l in n.live { if l.inward == inward && now + REPLACE_MS < l.born_ms + TUNNEL_LIFE_MS { count += 1 } }
+    for b in n.building { if b.inward == inward { count += 1 } }
+    count
+}
+
+fn Node.build(mut n: Node, inward: bool, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.os.Errno } {
+    let random = std.sys.Random.bytes(BUILD_RANDOM)?
+    let .Some(hops) = n.netdb.pick(n.cfg.hops, random, now) else { return }
+    let dice = std.bytes.load_u64_le(random, 256) & 0xffff_ffff
+    let end: End = .ToUs(n.us)
+    let via: Option<u32> = .None
+    if !inward {
+        let .Some(back) = n.entry(dice, now) else { return }
+        end = .Outward(back.gateway, back.tunnel)
+        via = .Some(back.tunnel)
+    }
+    let ask = std.bytes.Bytes.new()
+    let .Ok(request) = (try BuildRequest.new(hops, end, std.sys.Random.bytes(BUILD_RANDOM)?, now, mut ask)) else { return }
+    if request.envelope_key() is .Some((key, tag)) { n.garlic.expect(key, tag, now + BUILD_WAIT_MS) }
+    // Последнему узлу входящего туннеля передавать нам: звоним ему заранее.
+    let near = neighbour(hops, inward)
+    if !n.is_linked(near) && !n.connect_to(near, now)? { return }
+    let exits = n.usable(false, now)
+    let ask_id = request.ask_id
+    if inward && !exits.is_empty() {
+        let out = exits[dice % exits.len()]
+        n.building.push(Building { request: move request, inward, hops: hops.clone(), until_ms: now + BUILD_WAIT_MS, via: .Some(n.live[out].tunnel.first_id) })
+        n.send_out(out, .ToRouter(hops[0].hash), SHORT_TUNNEL_BUILD, ask_id, ask, now)?
+    } else {
+        n.building.push(Building { request: move request, inward, hops: hops.clone(), until_ms: now + BUILD_WAIT_MS, via })
+        n.send_to(hops[0].hash, SHORT_TUNNEL_BUILD, ask_id, ask, now)?
+    }
+}
+
+/// Проверяет каждый туннель в паре со встречным; пары каждый раз другие, поэтому виноватый быстро находится.
+fn Node.probe(mut n: Node, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.os.Errno } {
+    let exits = n.usable(false, now)
+    let entries = n.usable(true, now)
+    if exits.is_empty() || entries.is_empty() { return }
+    n.probe_round += 1
+    for k in 0..std.num.max(exits.len(), entries.len()) {
+        let out = exits[k % exits.len()]
+        let entry = n.live[entries[(k + n.probe_round) % entries.len()]].lease()
+        let random = std.sys.Random.bytes(48)?
+        let id = std.bytes.load_u32_be(random, 40)
+        let tag = std.bytes.load_u64_le(random, 32)
+        let key = bytes_32(random, 0)
+        let status = std.bytes.Bytes.new()
+        status.push_u32_be(id)
+        status.push_u64_be(now)
+        let plain = std.bytes.Bytes.new()
+        put_clove(DELIVERY_STATUS, id, now, status, mut plain)
+        // В конверте, чтобы выход не отличил проверку от остального.
+        let sealed = std.bytes.Bytes.new()
+        sealed.push_u32_be((plain.len() + 24).to_u32())
+        if (try Ticket { index: 0, tag, key }.seal(plain, mut sealed)) is .Err(_) { continue }
+        n.garlic.expect(key, tag, now + PROBE_WAIT_MS)
+        n.probes.push(Probe { id, out: n.live[out].tunnel.first_id, entry: entry.tunnel, until_ms: now + PROBE_WAIT_MS })
+        n.send_out(out, .ToTunnel(entry.gateway, entry.tunnel), GARLIC, id, sealed, now)?
+    }
+}
+
+/// Ставит в очередь поиск.
+fn Node.want(mut n: Node, key: [u8; 32], lease: bool, now: u64) {
+    for w in n.wanted { if w.key == key && w.lease == lease { return } }
+    if n.wanted.len() < MAX_WANTED { n.wanted.push(Wanted { key, lease, tried: [], until_ms: now }) }
+}
+
+fn Node.is_wanted(n: Node, key: [u8; 32], lease: bool) -> bool {
+    for w in n.wanted { if w.key == key && w.lease == lease { return true } }
+    false
+}
+
+fn Node.tick_wanted(mut n: Node, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.os.Errno } {
+    let i: u64 = 0
+    while i < n.wanted.len() {
+        if now < n.wanted[i].until_ms {
+            i += 1
+            continue
+        }
+        let key = n.wanted[i].key
+        let lease = n.wanted[i].lease
+        let next: Option<Hop> = if n.wanted[i].tried.len() >= MAX_TRIED { .None } else { n.netdb.closest(key, n.wanted[i].tried, now) }
+        // Пока туннелей нет, LeaseSet не ищем: напрямую мы выдали бы, что нам нужно.
+        if lease && (n.usable(true, now).is_empty() || n.usable(false, now).is_empty()) {
+            n.wanted[i].until_ms = now + 500
+            i += 1
+            continue
+        }
+        let .Some(to) = next else {
+            let _: Option<Wanted> = try n.wanted.remove(i)
+            if lease { n.lease_missing(key) }
+            continue
+        }
+        n.wanted[i].tried.push(to.hash)
+        n.wanted[i].until_ms = now + LOOKUP_WAIT_MS
+        if lease { n.ask_lease(to, key, now)? } else { n.ask_router(to.hash, key, 0b1000, now)? }
+        i += 1
+    }
+    // Иногда спрашиваем о случайном месте: так узнаём о новых роутерах, а устаревшие визитки обновляем.
+    if now >= n.next_explore_ms {
+        n.next_explore_ms = now + (if n.netdb.count() < FEW_ROUTERS { 15_000 } else { 60_000 })
+        if n.netdb.stale(20 * 60_000, now) is .Some(old) { n.want(old, false, now) }
+        let place = bytes_32(std.sys.Random.bytes(32)?, 0)
+        if n.netdb.count() < 1000 && n.netdb.closest(place, [], now) is .Some(to) {
+            n.explore = .Some(place)
+            n.ask_router(to.hash, place, 0b1100, now)?
+        }
+    }
+}
+
+/// Прямой вопрос соседу: сами визитки роутеров не тайна.
+fn Node.ask_router(mut n: Node, to: [u8; 32], key: [u8; 32], flags: u8, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.os.Errno } {
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(key)
+    body.push_bytes(n.us)
+    body.push_byte(flags)
+    body.push_u16_be(0)
+    n.send_to(to, DATABASE_LOOKUP, random_id()?, body, now)?
+}
+
+/// Вопрос о LeaseSet: через туннели в обе стороны и в конвертах. Floodfill не знает, кто спрашивает, узлы — о чём.
+fn Node.ask_lease(mut n: Node, to: Hop, key: [u8; 32], now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.os.Errno } {
+    let random = std.sys.Random.bytes(96)?
+    let dice = std.bytes.load_u64_le(random, 80) & 0xffff_ffff
+    let exits = n.usable(false, now)
+    let .Some(back) = n.entry(dice, now) else { return }
+    if exits.is_empty() { return }
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(key)
+    body.push_bytes(back.gateway)
+    // Искать LeaseSet, ответить в туннель и зашифровать ответ нашим ключом.
+    body.push_byte(0b1_0101)
+    body.push_u32_be(back.tunnel)
+    body.push_u16_be(0)
+    body.push_bytes(random[0..32])
+    body.push_byte(1)
+    body.push_bytes(random[32..40])
+    n.garlic.expect(bytes_32(random, 0), std.bytes.load_u64_le(random, 32), now + 4 * LOOKUP_WAIT_MS)
+    let id = random_id()?
+    let .Ok(sealed) = (try seal_for_router(to.key, Clove { kind: DATABASE_LOOKUP, id, body: move body }, random[40..72], now)) else { return }
+    n.send_out(exits[dice % exits.len()], .ToRouter(to.hash), GARLIC, id, sealed, now)?
+}
+
+/// DatabaseStore с визиткой от соседа. Берём только то, что искали, и его собственную.
+fn Node.router_found(mut n: Node, body: [u8], from: [u8; 32], now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.os.Errno } {
+    if body.len < 39 || body[32] & 0x0f != 0 { return }
+    let key = bytes_32(body, 0)
+    if key == n.us || (key != from && !n.is_wanted(key, false)) { return }
+    let at: u64 = if std.bytes.load_u32_be(body, 33) != 0 { 37 + 36 } else { 37 }
+    if body.len < at + 2 || body.len != at + 2 + std.bytes.load_u16_be(body, at).to_u64() { return }
+    let .Ok(raw) = (try std.compress.gzip.decompress(body[at + 2..body.len], MAX_RAW)) else { return }
+    if n.netdb.add(raw, now) != .Some(key) { return }
+    n.wanted.retain(|w| w.lease || w.key != key)
+    let parked = move n.parked
+    n.parked = []
+    for p in parked { if p.to == key { n.send_block(key, p.block.clone(), now)? } else { n.parked.push(Parked { to: p.to, block: p.block.clone(), until_ms: p.until_ms }) } }
+}
+
+/// DatabaseSearchReply: «не знаю, спроси этих». Совет ничем не подтверждён, поэтому берём понемногу.
+fn Node.advised(mut n: Node, body: [u8], from: Option<[u8; 32]>, now: u64) {
+    if body.len < 65 || body.len != 65 + body[32].to_u64() * 32 { return }
+    let key = bytes_32(body, 0)
+    let asked = n.explore == .Some(key)
+    if asked { n.explore = .None }
+    for i in 0..n.wanted.len() {
+        if n.wanted[i].key != key || n.wanted[i].lease != (from is .None) { continue }
+        asked = true
+        n.wanted[i].until_ms = now
+    }
+    if !asked { return }
+    for i in 0..std.num.min(body[32].to_u64(), 4) {
+        let hash = bytes_32(body, 33 + i * 32)
+        if hash != n.us && !n.netdb.has(hash) { n.want(hash, false, now) }
+    }
+}
+
+/// Рассылает свою визитку ближайшим floodfill, а они — остальным.
+fn Node.publish_router(mut n: Node, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.os.Errno } {
+    let zipped = stored_gzip(n.router.info, 0, 0, 0)
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(n.us)
+    body.push_byte(0)
+    body.push_u32_be(0)
+    body.push_u16_be(zipped.len().to_u16())
+    body.push_bytes(zipped)
+    let told: Vec<[u8; 32]> = []
+    for _ in 0..3 {
+        let .Some(to) = n.netdb.closest(n.us, told, now) else { return }
+        told.push(to.hash)
+        n.send_to(to.hash, DATABASE_STORE, random_id()?, body, now)?
+    }
+}

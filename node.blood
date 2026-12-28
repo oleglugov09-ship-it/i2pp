@@ -1,0 +1,221 @@
+/// Постоянная нода: один поток, одна очередь событий, все соединения неблокирующие.
+///
+/// Модули протокола ничего не знают о сети и времени, здесь они сходятся вместе:
+///   [[node_links]] — соединения с роутерами;
+///   [[node_tunnels]] — свои туннели и поиск в NetDB;
+///   [[node_flows]] — получатель, его потоки и местные программы.
+namespace i2pp
+
+pub struct Config {
+    pub dir: str
+    /// Адрес, на котором ждём роутеры; он же попадает в визитку.
+    pub host: str
+    pub port: u16
+    pub net_id: u8
+    /// Узлов в каждом туннеле и туннелей в каждую сторону.
+    pub hops: u64
+    pub tunnels: u64
+    pub proxy: Option<std.sys.SocketAddr>
+    /// Местный сервер, который открываем для I2P.
+    pub serve: Option<std.sys.SocketAddr>
+    /// Чужих туннелей и байт в секунду на них.
+    pub transit: u64
+    pub rate: u64
+}
+
+pub struct Node {
+    cfg: Config
+    seed: Vec<u8>
+    router: LocalRouter
+    us: [u8; 32]
+    netdb: NetDb
+    transits: Transits
+    poll: std.sys.Poller
+    next_id: u64
+
+    peers: Vec<Peer>
+    /// Сообщения самим себе и сообщения роутерам, чьи визитки ещё ищем.
+    loopback: Vec<Outgoing>
+    parked: Vec<Parked>
+    /// Соседи, с которыми оборвался разговор: позвонить ещё раз.
+    redial: Vec<[u8; 32]>
+    /// Начала недавних приветствий: повтор чужого рукопожатия не принимаем.
+    greetings: Vec<(u64, u64)>
+
+    building: Vec<Building>
+    live: Vec<Live>
+    next_build_ms: u64
+    probes: Vec<Probe>
+    probe_round: u64
+    next_probe_ms: u64
+    wanted: Vec<Wanted>
+    explore: Option<[u8; 32]>
+
+    me: Destination
+    garlic: Garlic
+    leases: Vec<LeaseSet>
+    /// С какого времени наш LeaseSet устарел: собираем несколько перемен в одну.
+    stale_ms: Option<u64>
+    publishing: Option<Publishing>
+    published: bool
+    flows: Vec<Flow>
+
+    said_ready: bool
+    next_tick_ms: u64
+    next_second_ms: u64
+    next_minute_ms: u64
+    next_publish_ms: u64
+    next_explore_ms: u64
+}
+
+priv const LISTEN_ROUTERS: u64 = 1
+priv const LISTEN_PROXY: u64 = 2
+/// Номера соединений и потоков идут после номеров слушающих сокетов.
+priv const FIRST_ID: u64 = 16
+/// Свою визитку обновляем, пока соседи не сочли её старой.
+priv const PUBLISH_EVERY_MS: u64 = 15 * 60_000
+
+fn say(text: str) needs { std.sys.Stdio } { let _: Option<()> = try std.sys.Stdio.write_out("$text\n") }
+
+fn secret_file(path: str, size: u64) -> Vec<u8> needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    if (try std.sys.Fs.read(path)) is .Ok(old) && old.len() == size { return old }
+    // Файл есть, но читается не так: затирать чужие или испорченные ключи нельзя.
+    if std.sys.Fs.exists(path)? { fail std.sys.io(std.sys.IoKind.Invalid, path) }
+    let fresh = std.sys.Random.bytes(size)?
+    // Права 0600: читать ключи может только владелец.
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, fresh)?
+    fresh
+}
+
+fn random_64() -> [u8; 64] needs { std.sys.Random } fails { std.os.Errno } {
+    let out: [u8; 64] = [0; 64]
+    let r = std.sys.Random.bytes(64)?
+    for i in 0..64 { out[i] = r[i] }
+    out
+}
+
+fn listen(at: std.sys.SocketAddr) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(at, std.sys.ListenOptions {})?
+    let made: Option<()> = try std.sys.Net.set_nonblocking(fd, true)
+    let raw = std.os.into_raw(move fd)
+    if made is .None { fail std.sys.io(std.sys.IoKind.Invalid, at.text()) }
+    raw
+}
+
+fn close_raw(fd: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
+
+/// Работает, пока не сломается очередь событий или источник случайных байт.
+pub fn run_node(cfg: Config)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno } {
+    std.sys.Fs.make_dir_all(cfg.dir)?
+    let now = now_ms()
+    let seed = secret_file("${cfg.dir}/router.keys", LOCAL_ROUTER_SEED)?
+    let me = Destination.new(secret_file("${cfg.dir}/destination.keys", DESTINATION_SEED)?)
+    let router = LocalRouter.at(seed, .Some((cfg.host.clone(), cfg.port)), now, cfg.net_id)
+    let netdb = NetDb.load("${cfg.dir}/netDb", cfg.net_id, now)?
+    let n = Node {
+        us: router.hash(), garlic: Garlic.new(me), transits: Transits.new(cfg.transit, cfg.rate, now), poll: std.sys.Poll.open()?,
+        seed, router: move router, netdb: move netdb, next_id: FIRST_ID, peers: [], loopback: [], parked: [], redial: [], greetings: [], building: [], live: [],
+        next_build_ms: 0, probes: [], probe_round: 0, next_probe_ms: 0, wanted: [], explore: .None, me: move me, leases: [], stale_ms: .None,
+        publishing: .None, published: false, flows: [], said_ready: false, next_tick_ms: 0, next_second_ms: 0, next_minute_ms: 0,
+        next_publish_ms: now + 2000, next_explore_ms: now + 3000, cfg: cfg.clone(),
+    }
+    // Своя визитка нужна соседям, чтобы познакомиться с нами до первого соединения.
+    std.sys.Fs.write_atomic("${cfg.dir}/router.info", n.router.info)?
+    let at = std.sys.SocketAddr.parse_ip(cfg.host, cfg.port) catch { std.Malformed { .. } => fail std.sys.io(std.sys.IoKind.Invalid, cfg.host) }
+    let routers = listen(at)?
+    std.sys.Poll.register(mut n.poll, routers, std.sys.Token { raw: LISTEN_ROUTERS }, std.sys.Interest.of(.Readable))?
+    let browsers: i32 = -1
+    if cfg.proxy is .Some(at) {
+        browsers = listen(at)?
+        std.sys.Poll.register(mut n.poll, browsers, std.sys.Token { raw: LISTEN_PROXY }, std.sys.Interest.of(.Readable))?
+    }
+    say("Роутер:  ${i2p_base64(n.us)}\nАдрес:   ${b32_name(n.me.hash)}\nЗнакомых роутеров: ${n.netdb.count()}")
+
+    let ready: Vec<std.sys.PollEvent> = []
+    while true {
+        // Потокам нужны частые часы, остальному хватает редких.
+        let pause: u64 = if !n.loopback.is_empty() { 0 } else if n.flows.is_empty() { 100 } else { 10 }
+        ready.clear()
+        std.sys.Poll.wait(mut n.poll, mut ready, .Some(pause * 1_000_000))?
+        let now = now_ms()
+        for i in 0..ready.len() {
+            let e = ready[i]
+            if e.token.raw == LISTEN_ROUTERS { n.accept_routers(routers, now)? }
+            else if e.token.raw == LISTEN_PROXY { n.accept_browsers(browsers, now) }
+            else { n.on_socket(e, now)? }
+        }
+        let own = move n.loopback
+        n.loopback = []
+        for m in own { n.handle(m.kind, m.id, m.body, n.us, now)? }
+        n.tick(now)?
+        n.pump_flows(now)?
+        n.flush_peers(now)?
+    }
+}
+
+fn Node.on_socket(mut n: Node, e: std.sys.PollEvent, now: u64)
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    for i in 0..n.peers.len() {
+        if n.peers[i].id == e.token.raw { return n.on_peer(i, e, now)? }
+    }
+    for i in 0..n.flows.len() {
+        if n.flows[i].id == e.token.raw { return n.on_local(i, e, now) }
+    }
+}
+
+/// Всё, что делается по часам.
+fn Node.tick(mut n: Node, now: u64)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    if now < n.next_tick_ms { return }
+    n.next_tick_ms = now + 100
+    n.tick_tunnels(now)?
+    n.tick_wanted(now)?
+    n.tick_destination(now)?
+    if now < n.next_second_ms { return }
+    n.next_second_ms = now + 5000
+    n.tick_peers(now)
+    n.garlic.tick(now)
+    n.transits.tick(now)
+    n.netdb.save()
+    n.parked.retain(|p| now < p.until_ms)
+    n.greetings.retain(|g| now < g.1 + 2 * 60_000)
+    if now >= n.next_publish_ms {
+        n.next_publish_ms = now + PUBLISH_EVERY_MS
+        n.router = LocalRouter.at(n.seed, .Some((n.cfg.host.clone(), n.cfg.port)), now, n.cfg.net_id)
+        let _: Option<()> = try std.sys.Fs.write_atomic("${n.cfg.dir}/router.info", n.router.info)
+        n.publish_router(now)?
+    }
+    if now < n.next_minute_ms { return }
+    n.next_minute_ms = now + 60_000
+    n.netdb.tick(now)
+    say("Состояние: туннелей ${n.count_live(true)}/${n.count_live(false)}, соседей ${n.peers.len()}, роутеров ${n.netdb.count()}, чужих туннелей ${n.transits.count()}, передано чужого ${n.transits.passed / 1024} КБ, потоков ${n.flows.len()}, сеансов ${n.garlic.sessions.len()}, меток ${n.garlic.waiting.len()}")
+}
+
+/// Сообщение I2NP от соседа `from` или от нас самих.
+fn Node.handle(mut n: Node, kind: u8, id: u32, body: [u8], from: [u8; 32], now: u64)
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    if kind == TUNNEL_DATA {
+        if n.from_tunnel(body, now)? { return }
+        if (try n.transits.data(body, now)) is .Ok(.Some(list)) { for m in list { n.send_to(m.to, m.kind, m.id, m.body, now)? } }
+    } else if kind == TUNNEL_GATEWAY {
+        let got = n.enter_transit(body, now)?
+        for m in got { n.send_to(m.to, m.kind, m.id, m.body, now)? }
+    } else if kind == SHORT_TUNNEL_BUILD {
+        if n.finish_build(id, body, now) { return }
+        let random = std.sys.Random.bytes(ANSWER_RANDOM)?
+        let answer: Option<Option<Outgoing>> = try n.transits.build(body, from, n.us, n.router.secret, now, random)
+        if answer is .Some(.Some(m)) { n.send_to(m.to, m.kind, m.id, m.body, now)? }
+    } else if kind == DATABASE_STORE { n.router_found(body, from, now)? }
+    else if kind == DATABASE_SEARCH_REPLY { n.advised(body, .Some(from), now) }
+}
+
+fn Node.enter_transit(mut n: Node, body: [u8], now: u64) -> Vec<Outgoing> needs { std.sys.Random } fails { std.os.Errno } {
+    try { n.transits.enter(body, now)? ?? [] } catch {
+        Malformed { .. } => []
+        std.os.Errno { code } => fail std.os.Errno { code }
+    }
+}

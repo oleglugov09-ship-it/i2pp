@@ -1,0 +1,31 @@
+namespace i2pp
+
+priv fn site() -> str { b32_name([5; 32]) }
+
+priv fn asked(text: str) -> Result<SiteRequest, BadRequest> { try read_request(std.bytes.of_str(text)) }
+
+test "a browser request is rebuilt without private headers" {
+    let host = site()
+    let .Ok(r) = asked("GET http://$host:8080/a?b=c HTTP/1.1\r\nHost: evil.example\r\nUser-Agent: Firefox\r\nReferer: http://x/\r\nProxy-Connection: x\r\nRange: bytes=0-\r\n\r\n") else { fail std.Malformed { at: 0 } }
+    let want: [u8; 32] = [5; 32]
+    assert r.site == want && r.port == 8080
+    assert r.head.to_str()? == "GET /a?b=c HTTP/1.1\r\nHost: $host:8080\r\nRange: bytes=0-\r\nUser-Agent: MYOB/6.66 (AN/ON)\r\nConnection: close\r\n\r\n"
+    let .Ok(bare) = asked("GET http://$host HTTP/1.1\r\n\r\n") else { fail std.Malformed { at: 1 } }
+    assert bare.port == 80 && bare.head.to_str()?.starts_with("GET / HTTP/1.1\r\n")
+}
+
+test "requests outside I2P and tricky ones are refused" {
+    let h = site()
+    for (text, why) in [
+        ("GET http://example.com/ HTTP/1.1\r\n\r\n", BadRequest.Outside), ("GET http://127.0.0.1/ HTTP/1.1\r\n\r\n", BadRequest.Outside),
+        ("GET http://$h.example.com/ HTTP/1.1\r\n\r\n", BadRequest.Outside), ("GET http://user@$h/ HTTP/1.1\r\n\r\n", BadRequest.NameUnknown),
+        ("GET http://site.i2p/ HTTP/1.1\r\n\r\n", BadRequest.NameUnknown), ("CONNECT $h:443 HTTP/1.1\r\n\r\n", BadRequest.NotSupported),
+        ("GET / HTTP/1.1\r\nHost: $h\r\n\r\n", BadRequest.NotSupported), ("GET http://$h/ HTTP/1.1\r\nA: b\nGET /x\r\n\r\n", BadRequest.Unreadable),
+        ("GET http://$h/ HTTP/1.1\r\nTransfer-Encoding : chunked\r\n\r\n", BadRequest.Unreadable), ("GET http://$h/ HTTP/1.1\r\n folded\r\n\r\n", BadRequest.Unreadable),
+        ("GET http://$h:0/ HTTP/1.1\r\n\r\n", BadRequest.Unreadable), ("GET http://$h:1:2/ HTTP/1.1\r\n\r\n", BadRequest.Unreadable), ("\r\n\r\n", BadRequest.Unreadable),
+    ] {
+        let got = asked(text)
+        assert got is .Err(e) && e == why
+    }
+    assert head_end(b"GET / HTTP/1.1\r\nA: b\r\n\r\nbody") == .Some(24) && head_end(b"GET / HTTP/1.1\r\n") is .None
+}

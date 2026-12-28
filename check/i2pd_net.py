@@ -5,7 +5,7 @@ OPT = os.path.expanduser('~/.local/opt/i2pd-3.0.0'); I2PP = os.path.join(HERE, '
 I2PD = sys.argv[1] if len(sys.argv) > 1 else OPT + '/usr/bin/i2pd'
 if os.environ.get('INSIDE') != '1':
     env = dict(os.environ, INSIDE='1', LD_LIBRARY_PATH=OPT + '/usr/lib/x86_64-linux-gnu')
-    os.execvpe('timeout', ['timeout', '-k', '1', '50', 'unshare', '-rn', '--pid', '--fork', '--kill-child', sys.executable, sys.argv[0], I2PD], env)
+    os.execvpe('timeout', ['timeout', '-k', '1', os.environ.get('LIMIT', '50'), 'unshare', '-rn', '--pid', '--fork', '--kill-child', '--mount-proc', sys.executable, sys.argv[0], I2PD], env)
 subprocess.run(['ip', 'link', 'set', 'lo', 'up'], check=True)
 
 # У каждого роутера свой адрес: с одного адреса i2pd ведёт только одно незавершённое рукопожатие, остальные обрывает.
@@ -17,18 +17,20 @@ floodfill = true
 host = %s
 address4 = %s
 port = %d
-loglevel = debug
+loglevel = ''' + os.environ.get('I2PD_LOG', 'debug') + '''
 reservedrange = false
 [ntcp2]
 published = true
 [reseed]
 threshold = 0
-''' + ''.join(f'[{s}]\nenabled = false\n' for s in ('ssu2', 'http', 'httpproxy', 'socksproxy', 'sam', 'i2cp'))
+''' + ''.join(f'[{s}]\nenabled = false\n' for s in ('ssu2', 'http', 'socksproxy', 'sam', 'i2cp'))
+NO_PROXY = '[httpproxy]\nenabled = false\n'
 
 class Router:
-    def __init__(s, root, name, port, extra=''):
+    def __init__(s, root, name, port, extra='', proxy=NO_PROXY, tunnels=''):
         s.name, s.port, s.dir = name, port, f'{root}/{name}'; host = f'127.0.0.{2 + port % 10}'; os.mkdir(s.dir)
-        open(s.dir + '/i2pd.conf', 'w').write(extra + CONF % (host, host, port))
+        open(s.dir + '/i2pd.conf', 'w').write(extra + CONF % (host, host, port) + proxy)
+        open(s.dir + '/tunnels.conf', 'w').write(tunnels)
         # Первый запуск нужен только ради ключей и визитки.
         s.start(); wait(lambda: os.path.exists(s.dir + '/router.info') and os.path.getsize(s.dir + '/router.info')); time.sleep(.2); s.p.kill(); s.p.wait()
         s.info = open(s.dir + '/router.info', 'rb').read(); s.hash = bob.H(s.info[:391])

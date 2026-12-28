@@ -1,0 +1,107 @@
+/// HTTP-прокси: разбор запроса браузера. Наружу, в обычный интернет, он не ходит никогда.
+namespace i2pp
+
+/// Запрос, готовый к отправке на сайт.
+pub struct SiteRequest { pub site: [u8; 32], pub port: u16, pub head: std.bytes.Bytes }
+
+@derive(Copy, Eq)
+pub enum BadRequest {
+    Unreadable
+    TooLong
+    /// HTTPS через CONNECT и запросы не к прокси.
+    NotSupported
+    /// Адрес не из I2P.
+    Outside
+    /// Имена вида site.i2p требуют адресной книги, её у нас нет.
+    NameUnknown
+}
+
+pub const MAX_HEAD: u64 = 16_384
+
+/// Заголовки, которые выдают пользователя или касаются только прокси.
+fn is_private(name: str) -> bool {
+    for n in ["host", "connection", "proxy-connection", "proxy-authorization", "keep-alive", "user-agent", "referer", "from", "via", "x-forwarded-for", "accept-language", "upgrade"] {
+        if name == n { return true }
+    }
+    false
+}
+
+/// Конец заголовков в `d`, вместе с пустой строкой; `.None` — ещё не пришли.
+pub fn head_end(d: [u8]) -> Option<u64> {
+    for i in 3..d.len { if d[i] == '\n' && d[i - 1] == '\r' && d[i - 2] == '\n' && d[i - 3] == '\r' { return .Some(i + 1) } }
+    .None
+}
+
+/// Разбирает заголовки запроса и собирает их заново: сайт не должен узнать о браузере лишнего.
+pub fn read_request(head: [u8]) -> SiteRequest fails { BadRequest } {
+    if head.len > MAX_HEAD { fail .TooLong }
+    // Управляющие байты и чужие переводы строк позволили бы спрятать один запрос в другом.
+    for i in 0..head.len {
+        let c = head[i]
+        let line_end = (c == '\r' && i + 1 < head.len && head[i + 1] == '\n') || (c == '\n' && i > 0 && head[i - 1] == '\r')
+        if (c < 0x20 && c != '\t' && !line_end) || c >= 0x7f { fail .Unreadable }
+    }
+    let text = std.text.from_utf8_slice(head) catch { std.Malformed { .. } => fail .Unreadable }
+    let lines = text.split("\r\n")
+    let first = lines[0].split(" ")
+    if first.len() != 3 || first[0].is_empty() || !first[2].starts_with("HTTP/1.") { fail .Unreadable }
+    if first[0] == "CONNECT" || !std.text.ascii_lower_str(first[1]).starts_with("http://") { fail .NotSupported }
+    let target = first[1][7..first[1].len()]
+    let slash = target.len()
+    for i in 0..target.len() {
+        if target.byte(i) == '/' || target.byte(i) == '?' {
+            slash = i
+            break
+        }
+    }
+    let place = target[0..slash].clone()
+    let path = target[slash..target.len()].clone()
+    let name = place.clone()
+    let port: u64 = 80
+    let parts = place.split(":")
+    if parts.len() == 2 {
+        name = parts[0].clone()
+        port = parts[1].parse_u64() ?? 0
+    }
+    if parts.len() > 2 || port == 0 || port > 65_535 { fail .Unreadable }
+    let low = std.text.ascii_lower_str(name)
+    if !low.ends_with(".i2p") { fail .Outside }
+    let .Some(site) = b32_hash(low) else { fail .NameUnknown }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("${first[0]} ${if path.starts_with("/") { "" } else { "/" }}$path HTTP/1.1\r\nHost: $place\r\n")
+    for i in 1..lines.len() {
+        if lines[i].is_empty() { continue }
+        let colon: Option<u64> = .None
+        for n in 0..lines[i].len() {
+            if lines[i].byte(n) == ':' {
+                colon = .Some(n)
+                break
+            }
+        }
+        let .Some(at) = colon else { fail .Unreadable }
+        // Пробел перед двоеточием и строки-продолжения разные серверы понимают по-разному.
+        if at == 0 || lines[i].byte(0) == ' ' || lines[i].byte(0) == '\t' || lines[i].byte(at - 1) == ' ' || lines[i].byte(at - 1) == '\t' { fail .Unreadable }
+        if !is_private(std.text.ascii_lower_str(lines[i][0..at].clone())) { out.push_str("${lines[i]}\r\n") }
+    }
+    out.push_str("User-Agent: MYOB/6.66 (AN/ON)\r\nConnection: close\r\n\r\n")
+    SiteRequest { site, port: port.to_u16(), head: move out }
+}
+
+/// Страница с ошибкой от самого прокси.
+pub fn error_page(status: str, why: str) -> std.bytes.Bytes {
+    let body = "<!doctype html><meta charset=utf-8><title>$status</title><p>$why</p>\n"
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 $status\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")
+    out
+}
+
+pub fn BadRequest.page(b: BadRequest) -> std.bytes.Bytes {
+    match b {
+        .Unreadable => error_page("400 Bad Request", "Запрос не разобрать.")
+        .TooLong => error_page("431 Request Header Fields Too Large", "Слишком длинные заголовки.")
+        .NotSupported => error_page("405 Method Not Allowed", "Прокси умеет только обычный HTTP.")
+        .Outside => error_page("403 Forbidden", "Прокси открывает только сайты I2P.")
+        .NameUnknown => error_page("404 Not Found", "Адресной книги пока нет, нужен адрес вида ….b32.i2p.")
+    }
+}
