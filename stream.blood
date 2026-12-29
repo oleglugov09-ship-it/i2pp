@@ -350,6 +350,8 @@ pub fn Stream.poll(mut s: Stream, us: Destination, now_ms: u64) -> Vec<std.bytes
         let left = s.unsent.len() - used
         // Пока собеседник не ответил, второй пакет ему не послать: мы не знаем номера.
         if s.close_sent || (!syn && s.their_id == 0) || s.flying.len() >= s.window { break }
+        // Данные могут обогнать наш первый ответ другим туннелем, а i2pd ждёт его после них всего 200 мс и рвёт поток.
+        if s.incoming && !s.flying.is_empty() && s.flying[0].seq == 0 { break }
         if !syn && left == 0 && !s.closing { break }
         let size = std.num.min(left, if syn { MAX_FIRST } else { s.max_payload })
         let close = s.closing && !syn && size == left

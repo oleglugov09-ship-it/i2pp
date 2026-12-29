@@ -204,6 +204,8 @@ fn Node.tick(mut n: Node, now: u64)
     if now < n.next_minute_ms { return }
     n.next_minute_ms = now + 60_000
     n.netdb.tick(now)
+    // Большие буферы Blood держит в куче: без этого освобождённое не возвращается системе, и память ползёт вверх.
+    std.mem.trim_heap()
     say("Состояние: туннелей ${n.count_live(true)}/${n.count_live(false)}, соседей ${n.peers.len()}, роутеров ${n.netdb.count()}, чужих туннелей ${n.transits.count()}, передано чужого ${n.transits.passed / 1024} КБ, потоков ${n.flows.len()}, сеансов ${n.garlic.sessions.len()}, меток ${n.garlic.waiting.len()}, ждало отправки ${n.most_queued / 1024} КБ, в потоках ${n.most_held / 1024} КБ")
     n.most_queued = 0
     n.most_held = 0

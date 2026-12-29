@@ -104,6 +104,26 @@ test "downloads survive loss, delay, repeats and disorder" {
     }
 }
 
+test "data never overtakes our first reply" {
+    let a = someone(1)
+    let b = someone(2)
+    let key: [u8; 32] = [3; 32]
+    let alice = Stream.open(111, b.hash, key, 80)
+    let hello = alice.poll(a, 1000)
+    let accepted = Stream.accept(parse_packet(hello[0])?, hello[0], 222, b.hash, key, 80)?
+    assert accepted is .Some(_)
+    let .Some(bob) = accepted else { return }
+    bob.receive(parse_packet(hello[0])?, hello[0], 1100)?
+    let first = bob.poll(b, 1100)
+    assert first.len() == 1
+    bob.write(pattern(0, 5000))
+    bob.finish()
+    for i in 0..10 { assert bob.poll(b, 1110 + i * 10).is_empty() }
+    alice.receive(parse_packet(first[0])?, first[0], 1300)?
+    for p in alice.poll(a, 1300 + ACK_DELAY_MS) { bob.receive(parse_packet(p)?, p, 1400 + ACK_DELAY_MS)? }
+    assert bob.poll(b, 1400 + ACK_DELAY_MS).len() > 1
+}
+
 test "a silent peer ends the stream" {
     let us = someone(1)
     let hash: [u8; 32] = [5; 32]
